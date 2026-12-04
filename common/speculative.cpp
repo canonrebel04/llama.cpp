@@ -1912,6 +1912,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
     bool    shared_workspace = false;
+    bool    retain_draft_enabled = true;
     static constexpr int32_t defer_max = 64;
     bool defer_enabled = false;
     bool chain_graph   = false;
@@ -2012,6 +2013,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+        char arch[32] = {};
+        llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+        // Qwen4's indexed draft cache uses the normal replay path until retained-draft verification supports it.
+        retain_draft_enabled = std::string_view(arch) != "qwen4exp";
         chain_graph   = !is_mem_shared && !chain_heads && chain_enabled && llama_model_supports_mtp_chain(llama_get_model(ctx_dft));
 
         if (chain_enabled && !is_mem_shared && !chain_heads && !chain_graph) {
@@ -2245,7 +2250,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool retain_draft_state(llama_seq_id seq_id, const common_speculative_draft_params & dparams) override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (!retain_draft_enabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
 

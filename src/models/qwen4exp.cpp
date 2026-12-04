@@ -590,8 +590,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer.
-    // export res_hc itself, never a reshape view: a pure view gets no backend assignment to read back.
-    res->t_h_nextn = res_hc;
+    // Export a materialized 2D tensor: device staging expects hc-wide rows,
+    // and a pure reshape view may have no backend assignment for readback.
+    res->t_h_nextn = ggml_cont_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
@@ -1262,10 +1263,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
-            model.layers[il].ffn_up,   NULL,
-            model.layers[il].ffn_gate, NULL,
-            model.layers[il].ffn_down, NULL,
-            NULL,
+            model.layers[il].ffn_up,   nullptr, nullptr,
+            model.layers[il].ffn_gate, nullptr, nullptr,
+            model.layers[il].ffn_down, nullptr, nullptr,
+            nullptr,
             LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
         return cur;
