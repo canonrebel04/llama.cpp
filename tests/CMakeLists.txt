@@ -497,6 +497,10 @@ endif()
 # this directory scope. CUDA headers + libcudart come in via CUDA::cudart.
 if (GGML_CUDA AND NOT GGML_BACKEND_DL AND TARGET ggml-cuda AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     find_package(CUDAToolkit REQUIRED)
+    add_executable(test-cuda-graph-recapture test-cuda-graph-recapture.cpp)
+    target_link_libraries(test-cuda-graph-recapture PRIVATE ggml-cuda ggml-base)
+    add_test(NAME test-cuda-graph-recapture COMMAND test-cuda-graph-recapture)
+    set_tests_properties(test-cuda-graph-recapture PROPERTIES SKIP_RETURN_CODE 77 LABELS "backend")
     add_executable(test-moe-cache
         test-moe-cache.cpp
         test-moe-cache-fixtures.cpp
