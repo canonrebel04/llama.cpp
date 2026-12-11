@@ -1115,6 +1115,8 @@ struct llama_model {
     void build_moe_sources();
     const std::vector<llama_moe_source_group> & moe_sources() const;
 
+    virtual bool graph_supports_recurrent_sparse_snapshots() const;
+
     void prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) const;
     void prefetch_rows(const ggml_tensor * tensor, const ggml_tensor * indices) const;
 

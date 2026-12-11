@@ -447,7 +447,7 @@ llama_model_bailing_hybrid::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * Vcur = kv_cmpr;
 
                 // wo is applied after the head-wise gate, so pass null here
-                attn_out = build_attn(inp_attn_k, nullptr, NULL, layer.wo_s,
+                attn_out = build_attn(inp_attn_k, nullptr, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, layer.wv_b, kq_scale_mla, il);
             } else { // MLA KV cache disabled -- fall back to MHA
                 ggml_tensor * q_pe = ggml_view_3d(
@@ -484,7 +484,7 @@ llama_model_bailing_hybrid::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * k_pe_repeated = ggml_repeat(ctx0, k_pe, k_pe_target);
                 ggml_tensor * Kcur = ggml_concat(ctx0, ggml_cont(ctx0, k_nope), k_pe_repeated, 0);
 
-                attn_out = build_attn(inp_attn_kv, nullptr, NULL, layer.wo_s,
+                attn_out = build_attn(inp_attn_kv, nullptr, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale_mla, il);
             }
             cb(attn_out, "attn_out", il);
@@ -520,9 +520,9 @@ llama_model_bailing_hybrid::graph::graph(const llm_graph_params & params) :
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                layer.ffn_up,   NULL, NULL,
-                layer.ffn_gate, NULL, NULL,
-                layer.ffn_down, NULL, NULL,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
+                layer.ffn_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
@@ -543,9 +543,9 @@ llama_model_bailing_hybrid::graph::graph(const llm_graph_params & params) :
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * ffn_shexp = build_ffn(cur,
-                    layer.ffn_up_shexp,   NULL, NULL,
-                    layer.ffn_gate_shexp, NULL, NULL,
-                    layer.ffn_down_shexp, NULL, NULL,
+                    layer.ffn_up_shexp,   NULL,
+                    layer.ffn_gate_shexp, NULL,
+                    layer.ffn_down_shexp, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
 

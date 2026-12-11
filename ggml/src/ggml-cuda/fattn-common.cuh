@@ -1084,6 +1084,8 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
         } else {
             static_assert(std::is_same_v<T, void>, "unsupported type");
         }
+    }
+}
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,

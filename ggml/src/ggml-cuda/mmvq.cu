@@ -1956,7 +1956,7 @@ void ggml_cuda_mul_mat_vec_q(
         if (convrot) {
             GGML_ASSERT(src1->type == GGML_TYPE_F32);
             ggml_cuda_convrot_quantize_q8_1(
-                src1_d, src1_q8_1.get(), ne10, s11, s12, s13,
+                (const float *) src1->data, src1_q8_1.get(), ne10, s11, s12, s13,
                 ne10_padded, ne11, ne12, ne13, stream);
         } else {
             quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);

@@ -201,6 +201,7 @@ struct server_batch {
         int32_t span_type = 0;
         int32_t attn_scope = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        int32_t output_index = -1;
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -450,7 +451,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, std::move(state_mtp));
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
@@ -469,7 +470,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, spec, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -4892,7 +4893,7 @@ private:
                                 // an MTP state that belongs to a longer prompt cannot be reused with a shorter prefix
                                 const bool mtp_needs_ckpt = has_mtp_state && n_past < slot.prompt.n_tokens();
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, mtp_needs_ckpt);
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -5792,8 +5793,8 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay) {
+                            synth_probs, slot.spec_synth_rng, slot.spec_replay.excludes_replayed_token_from_acceptance());
+                } else if (slot.spec_replay.excludes_replayed_token_from_acceptance()) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);

@@ -59,7 +59,7 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 #ifndef GGML_USE_HIP
         case 640: {
             GGML_ASSERT(V->ne[0] == 512);
-            ggml_cuda_flash_attn_ext_tile_case<640, 512>(ctx, dst);
+            ggml_cuda_flash_attn_ext_tile_case<640, 512, type_K, type_V>(ctx, dst);
         } break;
 #endif
         default:

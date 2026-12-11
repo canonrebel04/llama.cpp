@@ -6,6 +6,36 @@
 
 constexpr int gdn_cols_per_warp = 4;
 
+bool ggml_cuda_gated_delta_net_supported(int device, const ggml_tensor * dst) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED(device);
+    GGML_UNUSED(dst);
+    return false;
+#else
+    if (!ggml_gated_delta_net_validate(dst)) {
+        return false;
+    }
+    if (!ggml_are_same_stride(dst->src[0], dst->src[1])) {
+        return false;
+    }
+    const int64_t S_v = dst->src[2]->ne[0];
+    if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+        return false;
+    }
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    if (device < 0 || device >= info.device_count) {
+        return false;
+    }
+    const int64_t grid_size[3] = { dst->src[2]->ne[1], dst->src[2]->ne[3], (S_v + gdn_cols_per_warp - 1) / gdn_cols_per_warp };
+    for (int dim = 0; dim < 3; ++dim) {
+        if (grid_size[dim] > info.devices[device].max_grid_size[dim]) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
     const float *   pk;    // [S_v, H_k, n_pend, n_seqs]

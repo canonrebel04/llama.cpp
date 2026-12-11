@@ -42,6 +42,35 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Configure lazy row page advice (default: false) while idle, before the first staged decode attempt.
+// Returns false without changes if the CPU extension is unavailable or staged inputs were already checked.
+LLAMA_API bool llama_set_ple_prefetch(struct llama_context * ctx, bool enabled);
+
+LLAMA_API bool llama_recurrent_sparse_snapshots_supported(const struct llama_context * ctx);
+LLAMA_API bool llama_recurrent_set_sparse_snapshot_mode(
+        struct llama_context * ctx, bool enabled, int32_t selected_token);
+
+// Queue one decode using the previous backend-sampled token as device input.
+// Requires synchronized output and supported backend sampling. On success, normal output access refers to the new decode.
+// Stochastic sampling requires n_outputs_max_per_seq = 1. Discarding a queued position also requires restoring the sampler state saved before this call.
+// Returns 0 if queued, 1 if unsupported without changing memory, or a negative value on decode failure.
+LLAMA_API int32_t llama_decode_sampled(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+// Queue the next decode before waiting for the preceding sampled token, returned in previous.
+// Uses the same return codes as llama_decode_sampled. On success, only previous is ready; the new decode can still be running.
+LLAMA_API int32_t llama_decode_sampled_async(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_token * previous);
+
+struct llama_sampled_decode_item {
+    llama_seq_id seq_id;
+    llama_pos pos;
+};
+
+// Queue one token per sequence from the preceding output at (seq_id, pos - 1).
+// Items may select a subset of the preceding batch. previous follows item order.
+// Return codes and completion rules match llama_decode_sampled_async.
+LLAMA_API int32_t llama_decode_sampled_batch_async(
+        struct llama_context * ctx, const llama_sampled_decode_item * items, int32_t n_items, llama_token * previous);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 
@@ -112,6 +141,22 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+struct llama_moe_tensor_info {
+    enum ggml_type type;
+    size_t expert_size;
+    int64_t n_input;
+    int64_t n_output;
+    int64_t n_expert;
+    // Transformer block index parsed from the tensor name ("blk.<N>..."),
+    // or -1 when the layer cannot be determined.
+    int64_t layer;
+};
+
+LLAMA_API size_t llama_model_get_moe_tensor_info(
+        const struct llama_model * model,
+        struct llama_moe_tensor_info * info,
+        size_t capacity);
+
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
@@ -156,6 +201,66 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+
+LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
+LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, bool value);
+
+// mirrors:
+// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
+
+// LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
+LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
+
+// Set whether the context outputs the input embeddings of a specific layer
+LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+// mirrors:
+// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+
+// Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
+// Row r holds the token at batch index r, layers in ascending layer id order.
+LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+
+// Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+// (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+
+// Add an entry whose embedding is row `row` of the layer input device buffer of ctx_other.
+// All entries of the batch must be of this kind. Positions are set with llama_batch_ext_set_pos(), n_pos_per_embd of them.
+// Returns the batch index (>= 0), or the llama_batch_ext_add() error codes.
+LLAMA_API int32_t llama_batch_ext_add_embd_row(struct llama_batch_ext * batch, llama_seq_id seq_id, int32_t row);
+
+LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
+// Returns 1 when shared, 0 for incompatible placement, and -1 with an empty borrower scheduler after failure.
+LLAMA_API int32_t llama_attach_shared_workspace(
+              struct llama_context * borrower,
+              struct llama_context * owner);
+LLAMA_API bool llama_contexts_share_workspace(
+        const struct llama_context * ctx_a,
+        const struct llama_context * ctx_b);
+
+// Synchronize the context and ask capable backends to release cached transient physical mappings. This is a no-op unless live-context sizing is effective.
+LLAMA_API uint64_t llama_trim_transient_memory(struct llama_context * ctx);
+
+// Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
+// [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+// row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
+// Returns false if the buffer cannot be used, the rows are then extracted to host memory.
+LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
+
+// Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
+LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+// Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of src.
+// Returns whether decode accepts batches with state rows.
+LLAMA_API bool llama_set_embd_state_src(struct llama_context * ctx, struct llama_context * src);
+
+// The state of entry idx is row `row` of the h_nextn device buffer of the context set with llama_set_embd_state_src().
+// All entries of a batch have a state row, or none.
+LLAMA_API bool llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
 
 //
 // model/context data extraction

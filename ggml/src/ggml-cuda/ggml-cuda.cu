@@ -44,6 +44,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -64,6 +65,8 @@
 #include "ggml-cuda/top-k.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
+#include "ggml-cuda/topk-moe.cuh"
+#include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
@@ -3346,9 +3349,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0, cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
+    use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1], is_mul_mat_id);
 
-    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1])) {
+    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1->type, cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1], is_mul_mat_id)) {
         return false;
     }
 
@@ -3400,7 +3403,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool
     }
 
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat_id
-    if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_mmq_few(src0, src1, tensor->src[2], cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_mmq_few(src0, src1, tensor->src[2], tensor, cc)) {
         return false;
     }
 
@@ -3561,7 +3564,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
-    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
@@ -3710,7 +3713,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -3720,7 +3723,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
-            && ggml_cuda_should_use_mmvf(src1, cc, warp_size, /*ne11 =*/ 1)) {
+            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
         ggml_tensor dst_vec = *dst;
         dst_vec.ne[0] = ne11;
         dst_vec.ne[1] = 1;
@@ -3739,7 +3742,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // never mmvq/mmq (mmvq's type switch has no TQ cases and aborts).
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11) && !is_tq_weight) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
@@ -3813,27 +3816,39 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const ggml_prec prec = ggml_prec_get_acc(dst);
-    ggml_type compute_type = src0->type;
-    if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
-        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
-            compute_type = GGML_TYPE_BF16;
-        }
-    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
-        compute_type = GGML_TYPE_F32;
-    } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
-            compute_type = GGML_TYPE_F32;
-        }
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
-            compute_type = GGML_TYPE_F32;
+// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return true;
+    }
+
+    // keep in sync with the dispatch in ggml_cuda_mul_mat_id
+    const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
+    const bool ids_may_skip    = dst->op_params[GGML_MUL_MAT_ID_SKIP_IDS_PARAM] != 0;
+
+    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+        if (is_tq_weight_id) {
+            if (ggml_is_contiguous(src1)) {
+                return false; // capture-safe device-routed TQ matvec
+            }
+        } else if (ggml_is_quantized(src0->type)) {
+            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                return false;
+            }
+        } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+                ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+            return false;
+        } else if (src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc) && src0->ne[0] % 2 == 0) {
+            return false;
         }
     }
 
-    if (!ids_may_skip && ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], cc)) {
+    if (!ids_may_skip && ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
         return false;
     }
 
@@ -3893,7 +3908,7 @@ static bool ggml_cuda_mul_mat_id_impl(
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
-        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, cc);
+        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (!use_mmq_few && !mapped_experts && ne2 <= MMVQ_MAX_BATCH_SIZE) {
@@ -3912,7 +3927,7 @@ static bool ggml_cuda_mul_mat_id_impl(
                     return true;
                 }
             } else if (src0->type == GGML_TYPE_F8_E4M3 &&
-                    ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne2)) {
+                    ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return true;
             } else if (!ggml_is_quantized(src0->type) &&
@@ -3924,7 +3939,7 @@ static bool ggml_cuda_mul_mat_id_impl(
                 // matrix with an odd k reached the kernel and tripped its ncols assert.
                 // Declining here falls through to the sorted-routing path below.
                 if (src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc) &&
-                    ggml_cuda_should_use_mmvf(src0, cc, warp_size, src1->ne[2])) {
+                    ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, src1->ne[2], /*mul_mat_id =*/ true)) {
                     ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                     return true;
                 }
@@ -3935,33 +3950,1015 @@ static bool ggml_cuda_mul_mat_id_impl(
         // supported by the mmvq and general paths only; mmq/mmf are skipped
         const bool ids_may_skip = dst->op_params[GGML_MUL_MAT_ID_SKIP_IDS_PARAM] != 0;
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
-// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
-static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    GGML_TENSOR_BINARY_OP_LOCALS
+        if (!ids_may_skip && use_mmq_few) {
+            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return true;
+        }
 
-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        if (!ids_may_skip && (required_consumer == GGML_CUDA_MMID_CONSUMER_UNSUPPORTED ||
+                required_consumer == GGML_CUDA_MMID_CONSUMER_MMQ) &&
+                use_mmq && mapped_mmq && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/chooser_ne02)) {
+            if (mapped_experts) {
+                int32_t source_split = host_route->secondary_data ? host_route->secondary_begin : 0;
+                if (source_split == 0) {
+                    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                        source_split = std::max(source_split, host_route->expert_map[i02] + 1);
+                    }
+                }
+                GGML_ASSERT(source_split > 0);
+
+                ggml_cuda_pool_alloc<int32_t> expert_map(ctx.pool(), ne02);
+                ggml_cuda_pool_alloc<int32_t> source_wait_class(ctx.pool());
+                CUDA_CHECK(cudaMemcpyAsync(expert_map.get(), host_route->expert_map,
+                                           ne02 * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+                if (host_route->source_wait_class != nullptr) {
+                    source_wait_class.alloc(ne02);
+                    CUDA_CHECK(cudaMemcpyAsync(source_wait_class.get(), host_route->source_wait_class,
+                                               ne02 * sizeof(int32_t), cudaMemcpyHostToDevice, ctx.stream()));
+                }
+
+                ggml_cuda_mul_mat_q_mapped(
+                    ctx, src0, host_route->secondary_data ? host_route->secondary_data : src0->data,
+                    src1, ids, dst, expert_map.get(), source_split,
+                    source_wait_class.get(), host_route->stage_ready);
+            } else {
+                ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+            }
+            return true;
+        }
+
+        int64_t chooser_ne[GGML_MAX_DIMS];
+        memcpy(chooser_ne, src0->ne, sizeof(chooser_ne));
+        chooser_ne[2] = chooser_ne02;
+        if (!ids_may_skip && (required_consumer == GGML_CUDA_MMID_CONSUMER_UNSUPPORTED ||
+                required_consumer == GGML_CUDA_MMID_CONSUMER_MMF) && !mapped_experts &&
+                ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, chooser_ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+            return true;
+        }
+    }
+
+    if (required_consumer != GGML_CUDA_MMID_CONSUMER_UNSUPPORTED &&
+            required_consumer != GGML_CUDA_MMID_CONSUMER_GENERIC) {
         return false;
     }
 
-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
-    ggml_cuda_mm_fusion_args_host fusion = {};
-    if (scale_fold) {
-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+    GGML_ASSERT(mapped_experts || !use_mmq || ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(nb12 % nb11 == 0);
+    GGML_ASSERT(nb2  % nb1  == 0);
+
+    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
+        || ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3 ? GGML_TYPE_F32 : src0->type;
+    const ggml_type type_dst_sorted  = GGML_TYPE_F32;
+    const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
+    const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t ne_get_rows = ne12 * n_expert_used;
+    const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    const bool ids_helper_fits = ne12 > 1 && ne12 < (1 << 22) && (size_t) ne12*sizeof(uint32_t) <= smpbo &&
+        n_expert_used < (1 << 10) && ne02 <= INT_MAX;
+    const bool use_device_ids = host_route != nullptr && ids->type == GGML_TYPE_I32 &&
+        ids->ne[1] == ne12 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        ids->nb[0] == ggml_element_size(ids) && host_route->nb0 == sizeof(int32_t) &&
+        ids_helper_fits;
+
+    std::vector<int32_t> ids_to_sorted_host;
+    std::vector<int32_t> ids_from_sorted_host;
+    if (!use_device_ids) {
+        ids_to_sorted_host.reserve(2*ne_get_rows);
+        ids_from_sorted_host.resize(ne_get_rows, -1); // -1 = slot's expert not in this pack
     }
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
-    // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
-        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), (use_device_ids ? 3 : 2)*ne_get_rows);
+    // The sorted path only consumes the id maps; the helper's tile specs are
+// scratch output, sized for the seam-tile layout of a 32-row tile width.
+    constexpr int sorted_tile_width = 32;
+    const int n_tile_spec = use_device_ids ?
+        int((ne_get_rows + sorted_tile_width - 1) / sorted_tile_width + ne02) : 0;
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool());
+    if (use_device_ids) {
+        tile_spec.alloc(n_tile_spec);
+    }
+
+    std::vector<int32_t> tokens_per_expert(ne02);
+
+    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
+    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted); // +1 zero row for skipped slots
+
+    std::vector<char> ids_host;
+    const char * ids_host_data = host_route ? host_route->data : nullptr;
+    size_t ids_host_nb0 = host_route ? host_route->nb0 : 0;
+    size_t ids_host_nb1 = host_route ? host_route->nb1 : 0;
+    if (!use_device_ids) {
+        ids_host.resize(ggml_nbytes(ids));
+        CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ids_host_data = ids_host.data();
+        ids_host_nb0 = ids->nb[0];
+        ids_host_nb1 = ids->nb[1];
+    }
+
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                const int32_t expert_to_use = *(const int32_t *)(ids_host_data + i12*ids_host_nb1 + iex*ids_host_nb0);
+                assert(expert_to_use >= -1 && expert_to_use < ne02); // -1 = skip (hot/cold expert split)
+                if (expert_to_use == i02) {
+                    if (!use_device_ids) {
+                        ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+                        ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+                    }
+                    tokens_per_expert[i02]++;
+                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
+                    // break;
+                }
+            }
+        }
+    }
+    const int64_t ne_rows_used = ids_to_sorted_host.size();
+    GGML_ASSERT(ne_rows_used <= ne_get_rows);
+
+    if (ne_rows_used < ne_get_rows) {
+        // slots whose expert id was -1: scatter from a zeroed row so the
+        // pack outputs merge additively
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_rows_used*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+        for (auto & v : ids_from_sorted_host) {
+            if (v < 0) {
+                v = ne_rows_used;
+            }
+        }
+        ids_to_sorted_host.resize(ne_get_rows, 0); // pad; rows past ne_rows_used are never gathered
+    }
+
+    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
+    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+    if (use_device_ids) {
+        int32_t * ids_dst = ids_buf_dev.ptr + 2*ne_get_rows;
+        const int si1 = ids->nb[1] / ggml_element_size(ids);
+        const int sis1 = nb12 / nb11;
+        ggml_cuda_launch_mm_ids_helper(
+            (const int32_t *) ids->data, ids_buf_dev.ptr, ids_dst, tile_spec.get(),
+            ne02, ne12, n_expert_used, ne11, sorted_tile_width, si1, sis1, false,
+            nullptr, 0, 0, 0, stream);
+        ggml_cuda_launch_mm_ids_helper(
+            (const int32_t *) ids->data, ids_buf_dev.ptr + ne_get_rows, ids_dst, tile_spec.get(),
+            ne02, ne12, n_expert_used, ne11, sorted_tile_width, si1, sis1, true,
+            nullptr, 0, 0, 0, stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+        ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+        CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+        ne10, nb11, nb12, nb13,
+        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+        ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    std::vector<size_t> expert_row_offset(ne02);
+    size_t row_offset = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        expert_row_offset[i02] = row_offset;
+        row_offset += tokens_per_expert[i02];
+    }
+    GGML_ASSERT(row_offset == (size_t) ne_get_rows);
+
+    const int n_wait_classes = host_route && host_route->source_wait_class ? host_route->n_wait_classes : 1;
+    GGML_ASSERT(n_wait_classes > 0);
+    for (int wait_class = 0; wait_class < n_wait_classes; ++wait_class) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_NO_VMM)
+        if (wait_class > 0) {
+            GGML_ASSERT(host_route->stage_ready != nullptr);
+            CU_CHECK(cuStreamWaitValue32(
+                stream, (CUdeviceptr)(host_route->stage_ready + wait_class - 1), 1, CU_STREAM_WAIT_VALUE_EQ));
+        }
+#else
+        GGML_ASSERT(wait_class == 0);
+#endif
+
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            if (tokens_per_expert[i02] == 0 ||
+                (host_route && host_route->source_wait_class && host_route->source_wait_class[i02] != wait_class)) {
+                continue;
+            }
+
+            ggml_tensor src0_slice = *src0;
+            src0_slice.ne[2]    = 1;
+            src0_slice.nb[3]    = src0_slice.nb[2];
+            src0_slice.op       = GGML_OP_VIEW;
+            src0_slice.view_src = dst->src[0]; // non-const pointer to src0
+            int32_t physical_expert = host_route && host_route->expert_map ? host_route->expert_map[i02] : i02;
+            GGML_ASSERT(physical_expert >= 0);
+            char * expert_base = (char *) src0->data;
+            if (host_route && host_route->secondary_data && physical_expert >= host_route->secondary_begin) {
+                physical_expert -= host_route->secondary_begin;
+                GGML_ASSERT(physical_expert < host_route->secondary_count);
+                expert_base = (char *) host_route->secondary_data;
+            }
+            src0_slice.data = expert_base + physical_expert*nb02;
+
+            ggml_tensor src1_slice;
+            memset(&src1_slice, 0, sizeof(src1_slice));
+            src1_slice.buffer = src1->buffer;
+            src1_slice.type   = type_src1_sorted;
+            src1_slice.ne[0]  = ne10;
+            src1_slice.ne[1]  = tokens_per_expert[i02];
+            src1_slice.ne[2]  = 1;
+            src1_slice.ne[3]  = 1;
+            src1_slice.nb[0]  = ts_src1_sorted;
+            src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
+            src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
+            src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
+            src1_slice.data   = (char *) src1_sorted.ptr + expert_row_offset[i02]*src1_slice.nb[1];
+
+            ggml_tensor dst_slice;
+            memset(&dst_slice, 0, sizeof(dst_slice));
+            dst_slice.op = GGML_OP_MUL_MAT;
+            memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
+            dst_slice.buffer = dst->buffer;
+            dst_slice.type   = type_dst_sorted;
+            dst_slice.ne[0]  = ne0;
+            dst_slice.ne[1]  = tokens_per_expert[i02];
+            dst_slice.ne[2]  = 1;
+            dst_slice.ne[3]  = 1;
+            dst_slice.nb[0]  = ts_dst_sorted;
+            dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
+            dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+            dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+            dst_slice.data   = (char *) dst_sorted.ptr + expert_row_offset[i02]*dst_slice.nb[1];
+
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
+        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
+        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+        nb1, nb2, nb3, stream);
+    return true;
+}
+
+static bool ggml_cuda_kv_stream_staged_set_rows_range(
+        const ggml_backend_cuda_kv_stream_runtime_t runtime, const ggml_tensor * dst,
+        int64_t * first_row, int64_t * row_count) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    // set_rows_cuda_turbo{2,3,4} (set-rows.cu) write F32 -> turbo K/V but don't
+    // accept a row-base offset, which the true page-staging path below relies
+    // on. Force turbo writes through the online_write mirror fallback instead
+    // (two absolute-position ggml_cuda_op_set_rows calls, no offset needed).
+    if (dst->type == GGML_TYPE_TURBO2_0 || dst->type == GGML_TYPE_TURBO3_0 ||
+            dst->type == GGML_TYPE_TURBO4_0) {
         return false;
+    }
+    if (runtime == nullptr || runtime->resident_cache == nullptr ||
+            runtime->dirty_rows_remaining == 0 || runtime->dirty_rows.size() <= 1 ||
+            src0 == nullptr || src1 == nullptr || src0->type != GGML_TYPE_F32 ||
+            src1->type != GGML_TYPE_I64 ||
+            !ggml_backend_cuda_kv_stream_get_type_capabilities(
+                dst->type).online_write ||
+            src0->ne[1] != int64_t(runtime->dirty_rows.size()) ||
+            ggml_nelements(src1) != int64_t(runtime->dirty_rows.size()) ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            dst->nb[1] != ggml_row_size(dst->type, dst->ne[0])) {
+        return false;
+    }
+
+    const int64_t first = runtime->dirty_rows.front();
+    const int64_t count = int64_t(runtime->dirty_rows.size());
+    if (first < 0 || first + count > dst->ne[1]) {
+        return false;
+    }
+    for (int64_t i = 1; i < count; ++i) {
+        if (runtime->dirty_rows[size_t(i)] != first + i) {
+            return false;
+        }
+    }
+
+    *first_row = first;
+    *row_count = count;
+    return true;
+}
+
+bool ggml_cuda_mmid_direct_source_view_compute_for_test(
+        ggml_backend_t backend,
+        ggml_tensor * dst,
+        const ggml_cuda_mmid_direct_source_view * view,
+        ggml_cuda_mmid_consumer consumer) {
+    if (!ggml_backend_is_cuda(backend) || backend->context == nullptr || dst == nullptr ||
+            dst->op != GGML_OP_MUL_MAT_ID || dst->src[0] == nullptr || dst->src[1] == nullptr) {
+        return false;
+    }
+    auto * context = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(context->device);
+    return ggml_cuda_mul_mat_id_impl(
+        *context, dst, ggml_cuda_moe_use_mmq(dst->src[0], dst->src[1]->ne[2]), nullptr, consumer, view);
+}
+
+struct ggml_cuda_moe_ids_cache_key {
+    const void * data;
+    size_t       nbytes;
+    int64_t      ne0;
+    int64_t      ne1;
+    int64_t      ne2;
+    int64_t      ne3;
+    size_t       nb0;
+    size_t       nb1;
+    size_t       nb2;
+    size_t       nb3;
+    int          layer;
+};
+
+static bool operator==(const ggml_cuda_moe_ids_cache_key & a, const ggml_cuda_moe_ids_cache_key & b) {
+    return a.data == b.data && a.nbytes == b.nbytes &&
+        a.ne0 == b.ne0 && a.ne1 == b.ne1 && a.ne2 == b.ne2 && a.ne3 == b.ne3 &&
+        a.nb0 == b.nb0 && a.nb1 == b.nb1 && a.nb2 == b.nb2 && a.nb3 == b.nb3 &&
+        a.layer == b.layer;
+}
+
+enum ggml_cuda_moe_ids_kind {
+    GGML_CUDA_MOE_IDS_KIND_NONE,
+    GGML_CUDA_MOE_IDS_KIND_GATE,
+    GGML_CUDA_MOE_IDS_KIND_UP,
+    GGML_CUDA_MOE_IDS_KIND_GATE_UP,
+    GGML_CUDA_MOE_IDS_KIND_GATE_AND_UP,
+    GGML_CUDA_MOE_IDS_KIND_DOWN,
+};
+
+struct ggml_cuda_moe_ids_cache_state {
+    static constexpr size_t MAX_PUBLISHED = GGML_BACKEND_MOE_CANDIDATE_MAX_GROUPS;
+
+    int device = -1;
+    bool pending = false;
+    ggml_cuda_moe_ids_kind kind = GGML_CUDA_MOE_IDS_KIND_NONE;
+    ggml_cuda_moe_ids_cache_key key = {};
+    std::vector<char> bytes;
+    size_t nb0 = 0;
+    size_t nb1 = 0;
+    size_t nb2 = 0;
+
+    struct published_entry {
+        int32_t * host_ids = nullptr;
+        int32_t * device_ids = nullptr;
+        uint32_t * host_ready = nullptr;
+        uint32_t * device_ready = nullptr;
+        size_t count = 0;
+    };
+    struct published_key {
+        const void * data;
+        cudaStream_t stream;
+
+        bool operator==(const published_key & other) const {
+            return data == other.data && stream == other.stream;
+        }
+    };
+    struct published_key_hash {
+        size_t operator()(const published_key & key) const {
+            size_t h = std::hash<const void *>{}(key.data);
+            h ^= std::hash<void *>{}((void *) key.stream) + 0x9e3779b9 + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    std::unordered_map<published_key, published_entry, published_key_hash> published;
+
+    void clear_published() {
+        for (auto & item : published) {
+            if (item.second.host_ids) {
+                cudaFreeHost(item.second.host_ids);
+            }
+        }
+        published.clear();
+    }
+
+    ~ggml_cuda_moe_ids_cache_state() {
+        clear_published();
+    }
+};
+
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    cuda_graphs.clear();
+    delete moe_grouped_context;
+
+    if (copy_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[i][j] != nullptr) {
+                if (moe_ids_cache != nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(streams[i][j]));
+                }
+                CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
+            }
+            if (cublas_handles[i][j] != nullptr) {
+                CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
+            }
+            if (cublas_workspaces[i][j] != nullptr) {
+                CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+            }
+        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+        if (cublaslt_handles[i] != nullptr) {
+            CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
+        }
+#endif
+    }
+}
+
+static ggml_cuda_moe_ids_cache_state & ggml_cuda_moe_ids_cache_get(ggml_backend_cuda_context & ctx) {
+    if (ctx.moe_ids_cache == nullptr) {
+        ctx.moe_ids_cache = std::make_unique<ggml_cuda_moe_ids_cache_state>();
+    }
+    return *ctx.moe_ids_cache;
+}
+
+size_t ggml_cuda_moe_ids_cache_count_for_test(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    return ctx->moe_ids_cache != nullptr ? ctx->moe_ids_cache->published.size() : 0;
+}
+
+struct ggml_cuda_moe_ids_host {
+    const std::vector<char> * bytes = nullptr;
+    size_t nb0 = 0;
+    size_t nb1 = 0;
+    size_t nb2 = 0;
+    uint64_t d2h_time_us = 0;
+    uint64_t d2h_sync_count = 0;
+    bool cache_hit = false;
+    bool group_pending = false;
+};
+
+struct ggml_cuda_moe_ids_publish {
+    int32_t * ids = nullptr;
+    uint32_t * ready = nullptr;
+};
+
+static void ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache_state & state) {
+    state.device = -1;
+    state.pending = false;
+    state.kind = GGML_CUDA_MOE_IDS_KIND_NONE;
+    state.key = {};
+}
+
+static ggml_cuda_moe_ids_kind ggml_cuda_moe_ids_kind_from_name(const char * name) {
+    if (name == nullptr) {
+        return GGML_CUDA_MOE_IDS_KIND_NONE;
+    }
+    if (strstr(name, "_gate_up_") != nullptr) {
+        return GGML_CUDA_MOE_IDS_KIND_GATE_UP;
+    }
+    if (strstr(name, "_gate_") != nullptr) {
+        return GGML_CUDA_MOE_IDS_KIND_GATE;
+    }
+    if (strstr(name, "_up_") != nullptr) {
+        return GGML_CUDA_MOE_IDS_KIND_UP;
+    }
+    if (strstr(name, "_down_") != nullptr) {
+        return GGML_CUDA_MOE_IDS_KIND_DOWN;
+    }
+    return GGML_CUDA_MOE_IDS_KIND_NONE;
+}
+
+bool ggml_cuda_moe_use_mmq(const ggml_tensor * src0, int64_t n_tokens) {
+    const ggml_cuda_moe_ids_kind kind = ggml_cuda_moe_ids_kind_from_name(src0->name);
+    return kind != GGML_CUDA_MOE_IDS_KIND_NONE && n_tokens > 1;
+}
+
+static bool ggml_cuda_moe_use_compact_mmvq(const ggml_tensor * dst, int64_t n_compact_experts) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    ggml_cuda_mmid_capability_query query;
+    query.source_type = src0->type;
+    query.input_type = src1->type;
+    query.output_type = dst->type;
+    memcpy(query.source_ne, src0->ne, sizeof(query.source_ne));
+    memcpy(query.source_nb, src0->nb, sizeof(query.source_nb));
+    query.n_tokens = src1->ne[2];
+    query.n_experts = src0->ne[2];
+    query.phase = query.n_tokens == 1 ? GGML_CUDA_MMID_PHASE_DECODE : GGML_CUDA_MMID_PHASE_PREFILL;
+    query.mapping = GGML_CUDA_MMID_MAPPING_DIRECT;
+    query.use_mmq = ggml_cuda_moe_use_mmq(src0, query.n_tokens);
+    const auto & info = ggml_cuda_info();
+    const int device = ggml_cuda_get_device();
+    if (device < 0 || device >= info.device_count) {
+        return false;
+    }
+    query.cc = info.devices[device].cc;
+    query.warp_size = info.devices[device].warp_size;
+    query.smpbo = info.devices[device].smpbo;
+    return ggml_cuda_mmid_can_use_compact_mmvq(query, n_compact_experts);
+}
+
+static int ggml_cuda_moe_layer_from_name(const char * name) {
+    if (name == nullptr) {
+        return -1;
+    }
+
+    const char * blk = strstr(name, "blk.");
+    if (blk == nullptr) {
+        return -1;
+    }
+
+    blk += 4;
+    int layer = 0;
+    bool found_digit = false;
+    while (*blk >= '0' && *blk <= '9') {
+        found_digit = true;
+        layer = 10 * layer + (*blk - '0');
+        ++blk;
+    }
+
+    return found_digit ? layer : -1;
+}
+
+static ggml_cuda_moe_ids_cache_key ggml_cuda_moe_ids_cache_make_key(const ggml_tensor * ids, int layer) {
+    return {
+        ids->data,
+        ggml_nbytes(ids),
+        ids->ne[0],
+        ids->ne[1],
+        ids->ne[2],
+        ids->ne[3],
+        ids->nb[0],
+        ids->nb[1],
+        ids->nb[2],
+        ids->nb[3],
+        layer,
+    };
+}
+
+// The GPU publishes this aligned flag in mapped host memory.
+static uint32_t ggml_cuda_moe_ready_load(uint32_t * ready) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return cuda::atomic_ref<uint32_t, cuda::thread_scope_system>(*ready).load(cuda::memory_order_acquire);
+#else
+    return __atomic_load_n(ready, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void ggml_cuda_moe_ready_clear(uint32_t * ready) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system>(*ready).store(0, cuda::memory_order_release);
+#else
+    __atomic_store_n(ready, 0, __ATOMIC_RELEASE);
+#endif
+}
+
+static ggml_cuda_moe_ids_publish ggml_cuda_moe_prepare_ids_publish(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * ids) {
+    const size_t count = (size_t) ids->ne[0];
+    if (ctx.moe_grouped_context == nullptr || ctx.moe_grouped_context->state().n_slots == 0 || ids->ne[1] * ids->ne[2] != 1 ||
+            ids->nb[0] != sizeof(int32_t) || ggml_nbytes(ids) != count*sizeof(int32_t)) {
+        return {};
+    }
+
+    auto & ggml_cuda_moe_ids_cache = ggml_cuda_moe_ids_cache_get(ctx);
+
+    const ggml_cuda_moe_ids_cache_state::published_key key{ids->data, ctx.stream()};
+    auto & published = ggml_cuda_moe_ids_cache.published;
+    if (published.find(key) == published.end() && published.size() >= ggml_cuda_moe_ids_cache_state::MAX_PUBLISHED) {
+        return {};
+    }
+    auto & entry = published[key];
+    if (entry.host_ids && entry.count != count) {
+        // Captured graphs can still write to this allocation.
+        return {};
+    }
+    if (!entry.host_ids) {
+        void * host = nullptr;
+        const size_t bytes = count*sizeof(int32_t) + sizeof(uint32_t);
+        cudaError_t err = cudaHostAlloc(&host, bytes, cudaHostAllocMapped);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            return {};
+        }
+        void * device_ptr = nullptr;
+        err = cudaHostGetDevicePointer(&device_ptr, host, 0);
+        if (err != cudaSuccess || !device_ptr) {
+            cudaGetLastError();
+            cudaFreeHost(host);
+            return {};
+        }
+        entry.host_ids = (int32_t *) host;
+        entry.device_ids = (int32_t *) device_ptr;
+        entry.host_ready = (uint32_t *) (entry.host_ids + count);
+        entry.device_ready = (uint32_t *) (entry.device_ids + count);
+        entry.count = count;
+        ggml_cuda_moe_ready_clear(entry.host_ready);
+    }
+    return {entry.device_ids, entry.device_ready};
+}
+
+static ggml_cuda_moe_ids_host ggml_cuda_moe_read_ids(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * ids,
+        const char * tensor_name,
+        std::vector<char> & storage) {
+    ggml_cuda_moe_ids_host result;
+    const int device = ggml_cuda_get_device();
+    auto & ggml_cuda_moe_ids_cache = ggml_cuda_moe_ids_cache_get(ctx);
+    const int layer = ggml_cuda_moe_layer_from_name(tensor_name);
+    const ggml_cuda_moe_ids_cache_key key = ggml_cuda_moe_ids_cache_make_key(ids, layer);
+    const ggml_cuda_moe_ids_kind kind = ggml_cuda_moe_ids_kind_from_name(tensor_name);
+
+    if (layer < 0) {
+        ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache);
+    } else if (ggml_cuda_moe_ids_cache.pending &&
+            (ggml_cuda_moe_ids_cache.device != device || !(ggml_cuda_moe_ids_cache.key == key))) {
+        ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache);
+    }
+
+    if (ggml_cuda_moe_ids_cache.pending) {
+        if ((kind == GGML_CUDA_MOE_IDS_KIND_GATE && ggml_cuda_moe_ids_cache.kind == GGML_CUDA_MOE_IDS_KIND_UP) ||
+            (kind == GGML_CUDA_MOE_IDS_KIND_UP && ggml_cuda_moe_ids_cache.kind == GGML_CUDA_MOE_IDS_KIND_GATE)) {
+            ggml_cuda_moe_ids_cache.kind = GGML_CUDA_MOE_IDS_KIND_GATE_AND_UP;
+            result.cache_hit = true;
+        } else if (kind == GGML_CUDA_MOE_IDS_KIND_DOWN &&
+                (ggml_cuda_moe_ids_cache.kind == GGML_CUDA_MOE_IDS_KIND_UP ||
+                 ggml_cuda_moe_ids_cache.kind == GGML_CUDA_MOE_IDS_KIND_GATE_UP ||
+                 ggml_cuda_moe_ids_cache.kind == GGML_CUDA_MOE_IDS_KIND_GATE_AND_UP)) {
+            result.cache_hit = true;
+            ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache);
+        } else {
+            ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache);
+        }
+
+        if (result.cache_hit) {
+            result.bytes = &ggml_cuda_moe_ids_cache.bytes;
+            result.nb0 = ggml_cuda_moe_ids_cache.nb0;
+            result.nb1 = ggml_cuda_moe_ids_cache.nb1;
+            result.nb2 = ggml_cuda_moe_ids_cache.nb2;
+        }
+    }
+
+    if (!result.cache_hit) {
+        const bool starts_group = layer >= 0 && (kind == GGML_CUDA_MOE_IDS_KIND_GATE ||
+            kind == GGML_CUDA_MOE_IDS_KIND_UP || kind == GGML_CUDA_MOE_IDS_KIND_GATE_UP);
+        std::vector<char> * target = starts_group ? &ggml_cuda_moe_ids_cache.bytes : &storage;
+        const int64_t start_us = ggml_time_us();
+        const size_t row_bytes = ids->ne[0] * sizeof(int32_t);
+        const bool compact_ids = ids->type == GGML_TYPE_I32 && ids->ne[3] == 1 &&
+            ids->nb[0] == sizeof(int32_t) && ids->nb[1] >= row_bytes &&
+            ids->nb[2] == ids->nb[1] * (size_t) ids->ne[1];
+        if (compact_ids) {
+            const size_t rows = (size_t) ids->ne[1] * ids->ne[2];
+            target->resize(row_bytes * rows);
+            result.nb0 = sizeof(int32_t);
+            result.nb1 = row_bytes;
+            result.nb2 = row_bytes * (size_t) ids->ne[1];
+        } else {
+            target->resize(ggml_nbytes(ids));
+            result.nb0 = ids->nb[0];
+            result.nb1 = ids->nb[1];
+            result.nb2 = ids->nb[2];
+        }
+
+        const ggml_cuda_moe_ids_cache_state::published_key published_key{ids->data, ctx.stream()};
+        auto published = ggml_cuda_moe_ids_cache.published.find(published_key);
+        const bool can_use_published = ids->ne[1] * ids->ne[2] == 1 && published != ggml_cuda_moe_ids_cache.published.end() &&
+            published->second.count == (size_t) ids->ne[0] && target->size() == published->second.count*sizeof(int32_t);
+        bool ready = false;
+        if (can_use_published) {
+            const int64_t spin_start_us = ggml_time_us();
+            do {
+                for (int spin = 0; spin < 1024; ++spin) {
+                    if (ggml_cuda_moe_ready_load(published->second.host_ready) != 0) {
+                        ready = true;
+                        break;
+                    }
+                }
+            } while (!ready && ggml_time_us() - spin_start_us < 1000);
+            if (ready) {
+                memcpy(target->data(), published->second.host_ids, target->size());
+            }
+        }
+        if (!ready) {
+            if (compact_ids) {
+                const size_t rows = (size_t) ids->ne[1] * ids->ne[2];
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    target->data(), row_bytes, ids->data, ids->nb[1],
+                    row_bytes, rows, cudaMemcpyDeviceToHost, ctx.stream()));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(target->data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, ctx.stream()));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            result.d2h_sync_count = 1;
+        }
+        if (can_use_published) {
+            ggml_cuda_moe_ready_clear(published->second.host_ready);
+        }
+        result.d2h_time_us = (uint64_t) (ggml_time_us() - start_us);
+        result.bytes = target;
+
+        if (starts_group) {
+            ggml_cuda_moe_ids_cache.device = device;
+            ggml_cuda_moe_ids_cache.key = key;
+            ggml_cuda_moe_ids_cache.kind = kind;
+            ggml_cuda_moe_ids_cache.pending = true;
+            ggml_cuda_moe_ids_cache.nb0 = result.nb0;
+            ggml_cuda_moe_ids_cache.nb1 = result.nb1;
+            ggml_cuda_moe_ids_cache.nb2 = result.nb2;
+        } else {
+            ggml_cuda_moe_ids_cache_clear_pending(ggml_cuda_moe_ids_cache);
+        }
+    }
+
+    result.group_pending = ggml_cuda_moe_ids_cache.pending &&
+        ggml_cuda_moe_ids_cache.device == device && ggml_cuda_moe_ids_cache.key == key;
+    return result;
+}
+
+struct ggml_cuda_moe_host_staging_runtime_capability {
+    ggml_cuda_mmid_consumer consumer = GGML_CUDA_MMID_CONSUMER_UNSUPPORTED;
+    ggml_cuda_mmid_mapping mapping = GGML_CUDA_MMID_MAPPING_DIRECT;
+    int64_t materialized_experts = 0;
+};
+
+static bool ggml_cuda_moe_host_staging_capability(
+        const ggml_tensor * dst,
+        const ggml_cuda_moe_graph_capability_witness & witness,
+        int64_t n_unique,
+        ggml_cuda_moe_host_staging_runtime_capability * runtime) {
+    if (dst == nullptr || dst->src[0] == nullptr || dst->src[1] == nullptr || runtime == nullptr || n_unique <= 0 ||
+            witness.tensor != dst->src[0] || witness.strategy != GGML_CUDA_MOE_EXECUTION_STRATEGY_HOST_STAGED ||
+            witness.consumer == GGML_CUDA_MMID_CONSUMER_UNSUPPORTED ||
+            (witness.materialized_mapping != GGML_CUDA_MMID_MAPPING_DIRECT &&
+                witness.materialized_mapping != GGML_CUDA_MMID_MAPPING_SOURCE_MAP)) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const auto & info = ggml_cuda_info();
+    const int device = ggml_cuda_get_device();
+    if (device < 0 || device >= info.device_count || src0->ne[2] <= 0 || n_unique > src0->ne[2]) {
+        return false;
+    }
+
+    ggml_cuda_mmid_capability_query native;
+    native.source_type = src0->type;
+    native.input_type = src1->type;
+    native.output_type = dst->type;
+    memcpy(native.source_ne, src0->ne, sizeof(native.source_ne));
+    memcpy(native.source_nb, src0->nb, sizeof(native.source_nb));
+    native.n_tokens = src1->ne[2];
+    native.n_experts = src0->ne[2];
+    native.cc = info.devices[device].cc;
+    native.warp_size = info.devices[device].warp_size;
+    native.smpbo = info.devices[device].smpbo;
+    native.phase = native.n_tokens == 1 ? GGML_CUDA_MMID_PHASE_DECODE : GGML_CUDA_MMID_PHASE_PREFILL;
+    native.mapping = GGML_CUDA_MMID_MAPPING_DIRECT;
+    native.use_mmq = ggml_cuda_moe_use_mmq(src0, native.n_tokens);
+    if (witness.n_rows > 1 && !ggml_cuda_mmid_can_use_compact_mmvq(native, witness.n_slots)) {
+        native.mapping = GGML_CUDA_MMID_MAPPING_SOURCE_MAP;
+    }
+    const auto native_capability = ggml_cuda_mmid_get_capability(native);
+    if (native_capability.reason != GGML_CUDA_MMID_CAPABILITY_OK ||
+            native_capability.selection != witness.consumer || witness.phase != native.phase ||
+            witness.mapping != native.mapping || witness.n_tokens != native.n_tokens ||
+            witness.n_experts != native.n_experts || witness.use_mmq != static_cast<uint32_t>(native.use_mmq)) {
+        return false;
+    }
+
+    ggml_cuda_mmid_capability_query materialized = native;
+    materialized.phase = static_cast<ggml_cuda_mmid_phase>(witness.materialized_phase);
+    materialized.mapping = static_cast<ggml_cuda_mmid_mapping>(witness.materialized_mapping);
+    materialized.preferred_consumer = static_cast<ggml_cuda_mmid_consumer>(witness.consumer);
+    materialized.independent_rows = witness.row_semantics == GGML_GRAPH_EXECUTION_ROW_SEMANTICS_INDEPENDENT;
+    const auto expected_phase = materialized.independent_rows ? GGML_CUDA_MMID_PHASE_DECODE : native.phase;
+    if (materialized.phase != expected_phase) {
+        return false;
+    }
+    if (materialized.mapping == GGML_CUDA_MMID_MAPPING_DIRECT) {
+        if (materialized.source_nb[2] > SIZE_MAX / static_cast<size_t>(n_unique)) {
+            return false;
+        }
+        materialized.n_experts = n_unique;
+        materialized.source_ne[2] = n_unique;
+        materialized.source_nb[3] = materialized.source_nb[2] * static_cast<size_t>(n_unique);
+    }
+    const auto capability = ggml_cuda_mmid_get_capability(materialized);
+    if (capability.reason != GGML_CUDA_MMID_CAPABILITY_OK || capability.selection != witness.consumer) {
+        return false;
+    }
+    runtime->consumer = capability.selection;
+    runtime->mapping = materialized.mapping;
+    runtime->materialized_experts = materialized.mapping == GGML_CUDA_MMID_MAPPING_DIRECT ? n_unique : src0->ne[2];
+    return true;
+}
+
+static void ggml_cuda_moe_record_legacy_op(
+        ggml_cuda_moe_grouped_context * owner,
+        bool is_decode,
+        bool staged,
+        bool split_staged,
+        bool overflow,
+        uint64_t unique_experts,
+        uint64_t ids_bytes,
+        uint64_t ids_d2h_time_us,
+        uint64_t ids_d2h_sync_count,
+        uint64_t acquire_time_us,
+        uint64_t remap_time_us,
+        uint64_t copy_wait_event_count,
+        uint64_t copy_wait_event_time_us,
+        uint64_t total_time_us,
+        bool ids_cache_hit) {
+    if (owner != nullptr) {
+        owner->record_legacy_op(
+            is_decode, staged, split_staged, overflow, unique_experts, ids_bytes, ids_d2h_time_us, ids_d2h_sync_count,
+            acquire_time_us, remap_time_us, copy_wait_event_count, copy_wait_event_time_us, total_time_us, ids_cache_hit);
+    } else {
+        ggml_cuda_moe_record_op_stats(
+            is_decode, staged, split_staged, overflow, unique_experts, ids_bytes, ids_d2h_time_us, ids_d2h_sync_count,
+            acquire_time_us, remap_time_us, copy_wait_event_count, copy_wait_event_time_us, total_time_us, ids_cache_hit);
+    }
+}
+
+// Per-op staging fallback for the cached path. Used when the persistent cache
+// either isn't initialized or its slot size doesn't match this op's expert
+// stride. Same approach as iteration 1: stage every unique expert touched by
+// this op into a pool scratch buffer, run the impl, free the scratch.
+static void ggml_cuda_mul_mat_id_staged(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                        const std::vector<char> & ids_host_bytes,
+                                        size_t ids_host_nb0,
+                                        size_t ids_host_nb1,
+                                        size_t ids_host_nb2,
+                                        bool single_row,
+                                        bool telemetry_is_decode,
+                                        bool overflow,
+                                        ggml_cuda_moe_cache * cache,
+                                        ggml_cuda_moe_grouped_context * owner,
+                                        bool ids_cache_hit) {
+    const int64_t op_start_us = ggml_time_us();
+    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * ids  = dst->src[2];
+    cudaStream_t  stream = ctx.stream();
+    const bool    use_mmq = ggml_cuda_moe_use_mmq(src0, dst->src[1]->ne[2]);
+
+    const int64_t n_experts_total = src0->ne[2];
+    const size_t  expert_stride   = src0->nb[2];
+
+    const int64_t ids_ne0 = ids->ne[0];
+    const int64_t ids_ne1 = ids->ne[1];
+    const int64_t ids_ne2 = ids->ne[2];
+    std::vector<int32_t> expert_to_pos(n_experts_total, -1);
+    std::vector<int32_t> unique_experts;
+    unique_experts.reserve(std::min<int64_t>(n_experts_total, 64));
+
+    for (int64_t i2 = 0; i2 < ids_ne2; ++i2) {
+        for (int64_t i1 = 0; i1 < ids_ne1; ++i1) {
+            for (int64_t i0 = 0; i0 < ids_ne0; ++i0) {
+                const int32_t eid = *(const int32_t *)(ids_host_bytes.data()
+                    + i2*ids_host_nb2 + i1*ids_host_nb1 + i0*ids_host_nb0);
+                GGML_ASSERT(eid >= 0 && eid < n_experts_total);
+                if (expert_to_pos[eid] < 0) {
+                    expert_to_pos[eid] = (int32_t)unique_experts.size();
+                    unique_experts.push_back(eid);
+                }
+            }
+        }
+    }
+
+    const int n_unique = (int)unique_experts.size();
+    GGML_ASSERT(n_unique > 0);
+    const bool compact_mmvq = !single_row && ggml_cuda_moe_use_compact_mmvq(dst, n_unique);
+    const auto source_capability = ggml_cuda_mmid_source_capability_for(src0->type);
+    const bool compact_mmq = !single_row && !compact_mmvq && use_mmq &&
+        (source_capability.flags & GGML_CUDA_MMID_SOURCE_MMQ) != 0 &&
+        (source_capability.flags & GGML_CUDA_MMID_SOURCE_MAPPED_MMQ) == 0 &&
+        ggml_cuda_should_use_mmq(
+            src0->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst->src[1]->ne[2], n_unique);
+    const bool compact_source = single_row || compact_mmvq || compact_mmq;
+
+    // Match CUDA tensor tail padding for staged quantized sources.
+    const int64_t row_remainder = src0->ne[0] % MATRIX_ROW_PADDING;
+    const size_t source_padding = ggml_is_quantized(src0->type) && row_remainder != 0 ?
+        ggml_row_size(src0->type, MATRIX_ROW_PADDING - row_remainder) : 0;
+    GGML_ASSERT(expert_stride > 0 && (size_t) n_unique <= (SIZE_MAX - source_padding) / expert_stride);
+    const size_t staged_expert_bytes = (size_t) n_unique * expert_stride;
+    const size_t staged_source_bytes = staged_expert_bytes + source_padding;
+    ggml_cuda_pool_alloc<char> scratch_experts(ctx.pool(), staged_source_bytes);
+
+    const char * src_base = (const char *)src0->data;
+    std::vector<const void *> host_ptrs;
+    if (overflow && cache) {
+        host_ptrs.reserve(n_unique);
+        for (int32_t eid : unique_experts) {
+            host_ptrs.push_back(src_base + (size_t)eid * expert_stride);
+        }
+    }
+
+    std::vector<int> split_slot_ids(n_unique, -1);
+    std::vector<int32_t> source_wait_class_host;
+    ggml_cuda_pool_alloc<uint32_t> stage_ready(ctx.pool());
+    int stage_ready_capacity = 0;
+    if (overflow && !compact_source && ggml_cuda_moe_cache_can_overlap_staging(cache)) {
+        const int n_slots = ggml_cuda_moe_cache_n_slots(cache);
+        GGML_ASSERT(n_slots > 0);
+        const size_t n_staging_waves = 1 + ((size_t) n_unique - 1) / (size_t) n_slots;
+        GGML_ASSERT(n_staging_waves < (size_t) std::numeric_limits<int>::max());
+        stage_ready_capacity = 1 + (int) n_staging_waves;
+        source_wait_class_host.resize(n_unique);
+        stage_ready.alloc(stage_ready_capacity);
+    }
+    int n_resident = 0;
+    int n_wait_classes = 1;
+    bool split_staged = false;
+    if (overflow && cache && src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_NVFP4) {
+        const int n_slots = ggml_cuda_moe_cache_n_slots(cache);
+        const int min_resident = n_slots / 6 + (n_slots % 6 != 0);
+        if (!source_wait_class_host.empty()) {
+            if (owner != nullptr && ggml_cuda_moe_take_split_staging_poison_for_test(owner)) {
+                CUDA_CHECK(cudaMemsetAsync(scratch_experts.get(), 0xff, staged_source_bytes, stream));
+            }
+            split_staged = ggml_cuda_moe_cache_prepare_split_staging(
+                cache, host_ptrs.data(), n_unique, expert_stride, source_padding, min_resident,
+                split_slot_ids.data(), source_wait_class_host.empty() ? nullptr : source_wait_class_host.data(),
+                &n_resident, scratch_experts.get(), stage_ready.get(), stage_ready_capacity, &n_wait_classes, stream,
+                telemetry_is_decode);
+        }
+    }
+
+    bool cache_staged = false;
+    if (overflow && cache && !split_staged) {
+        cache_staged = ggml_cuda_moe_cache_copy_to_staging(
+            cache, host_ptrs.data(), n_unique, expert_stride, scratch_experts.get(), stream, telemetry_is_decode);
+    }
+
+    if (!cache_staged && !split_staged) {
+        char * dst_base = (char *)scratch_experts.get();
+        for (int i = 0; i < n_unique; ++i) {
+            const int32_t eid = unique_experts[i];
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst_base + (size_t)i * expert_stride,
+                src_base + (size_t)eid * expert_stride,
+                expert_stride,
+                cudaMemcpyHostToDevice, stream));
+        }
+    }
+    if (!split_staged && source_padding > 0) {
+        CUDA_CHECK(cudaMemsetAsync(
+            scratch_experts.get() + staged_expert_bytes, 0, source_padding, stream));
+    }
+
+    const size_t ids_total_elems = (size_t)ids_ne0 * ids_ne1 * ids_ne2;
+    if (split_staged) {
+        const int n_slots = ggml_cuda_moe_cache_n_slots(cache);
+        std::vector<int32_t> expert_source_host(n_experts_total, -1);
+        std::vector<int32_t> expert_wait_class_host(n_experts_total, -1);
+        int n_misses = 0;
+        for (int i = 0; i < n_unique; ++i) {
+            const int32_t eid = unique_experts[i];
+            if (split_slot_ids[i] < 0) {
+                expert_source_host[eid] = n_slots + n_misses++;
+            } else {
+                expert_source_host[eid] = split_slot_ids[i];
+            }
+            expert_wait_class_host[eid] = source_wait_class_host[i];
+        }
+        GGML_ASSERT(n_resident > 0 && n_misses > 0 && n_resident + n_misses == n_unique);
+
+        ggml_tensor src0_synth = *src0;
+        src0_synth.ne[2] = n_experts_total;
+        src0_synth.nb[3] = src0_synth.nb[2] * (size_t)n_experts_total;
+        src0_synth.data = ggml_cuda_moe_cache_slot_ptr(cache, 0);
+
+        ggml_tensor * orig_src0 = dst->src[0];
+        dst->src[0] = &src0_synth;
+        const ggml_cuda_mul_mat_id_host_route host_route = {
+            ids_host_bytes.data(), ids_host_nb0, ids_host_nb1, expert_source_host.data(),
+            scratch_experts.get(), n_slots, n_misses, expert_wait_class_host.data(), n_wait_classes, stage_ready.get(),
+        };
+        ggml_cuda_mul_mat_id_impl(ctx, dst, use_mmq, &host_route);
+        dst->src[0] = orig_src0;
+
+        if (stage_ready.get() != nullptr) {
+            const bool staging_finished = ggml_cuda_moe_cache_finish_split_staging(cache, stream);
+            GGML_ASSERT(staging_finished);
+        }
+
+        const bool slots_released = ggml_cuda_moe_cache_release_split_slots(
+            cache, split_slot_ids.data(), n_unique, stream);
+        GGML_ASSERT(slots_released);
+        ggml_cuda_moe_record_legacy_op(owner,
+            telemetry_is_decode, true, true, overflow, (uint64_t)n_unique, (uint64_t)ggml_nbytes(ids),
+            0, 0, 0, 0, 0, 0, (uint64_t)(ggml_time_us() - op_start_us), ids_cache_hit);
+        return;
     }
 
     if (compact_source) {
@@ -3977,64 +4974,127 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             }
         }
 
-    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+        ggml_cuda_pool_alloc<int32_t> scratch_ids(ctx.pool(), ids_total_elems);
+        CUDA_CHECK(cudaMemcpyAsync(scratch_ids.get(), remapped_ids_host.data(),
+                                   ids_total_elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
-    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
-        // The custom vector kernel can be used over batched cuBLAS GEMM.
-        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
-        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+        ggml_tensor src0_synth = *src0;
+        src0_synth.ne[2] = n_unique;
+        src0_synth.nb[3] = src0_synth.nb[2] * (size_t) n_unique;
+        src0_synth.data = scratch_experts.get();
+
+        ggml_tensor ids_synth = *ids;
+        ids_synth.data = scratch_ids.get();
+        ids_synth.nb[0] = sizeof(int32_t);
+        ids_synth.nb[1] = (size_t)ids_ne0 * sizeof(int32_t);
+        ids_synth.nb[2] = (size_t)ids_ne0 * ids_ne1 * sizeof(int32_t);
+        ids_synth.nb[3] = ids_synth.nb[2];
+
+        ggml_tensor * orig_src0 = dst->src[0];
+        ggml_tensor * orig_ids = dst->src[2];
+        dst->src[0] = &src0_synth;
+        dst->src[2] = &ids_synth;
+        const bool dispatched = ggml_cuda_mul_mat_id_impl(
+            ctx, dst, use_mmq, nullptr,
+            compact_mmvq ? GGML_CUDA_MMID_CONSUMER_MMVQ :
+                compact_mmq ? GGML_CUDA_MMID_CONSUMER_MMQ : GGML_CUDA_MMID_CONSUMER_UNSUPPORTED);
+        dst->src[0] = orig_src0;
+        dst->src[2] = orig_ids;
+        GGML_ASSERT(dispatched);
+
+        ggml_cuda_moe_record_legacy_op(owner,
+            telemetry_is_decode, true, false, overflow, (uint64_t) n_unique, (uint64_t) ggml_nbytes(ids),
+            0, 0, 0, 0, 0, 0, (uint64_t) (ggml_time_us() - op_start_us), ids_cache_hit);
+        return;
+    }
+
+    ggml_tensor src0_synth = *src0;
+    src0_synth.ne[2] = n_experts_total;
+    src0_synth.nb[3] = src0_synth.nb[2] * (size_t) n_experts_total;
+    src0_synth.data  = scratch_experts.get();
+
+    ggml_tensor * orig_src0 = dst->src[0];
+    dst->src[0] = &src0_synth;
+
+    const ggml_cuda_mul_mat_id_host_route host_route = {
+        ids_host_bytes.data(), ids_host_nb0, ids_host_nb1, expert_to_pos.data(),
+    };
+    ggml_cuda_mul_mat_id_impl(ctx, dst, use_mmq, &host_route);
+
+    dst->src[0] = orig_src0;
+
+    ggml_cuda_moe_record_legacy_op(owner,
+        telemetry_is_decode, true, false, overflow, (uint64_t) n_unique, (uint64_t) ggml_nbytes(ids),
+        0, 0, 0, 0, 0, 0, (uint64_t) (ggml_time_us() - op_start_us), ids_cache_hit);
+}
+
+static bool ggml_cuda_mul_mat_id_grouped_host_staged(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        ggml_cuda_moe_graph_group_dispatch * group,
+        const ggml_cuda_moe_graph_binding & binding) {
+    auto * owner = ctx.moe_grouped_context;
+    auto lease = owner != nullptr ?
+        owner->acquire_grouped_host_staging(group, binding, dst, ctx.stream()) :
+        ggml_cuda_moe_grouped_host_staging_lease{};
+    ggml_cuda_moe_cache * cache = lease.get();
+    if (!lease || cache == nullptr) {
         return false;
     }
-    // A transposed vector can still use MMVF (i.e. ne01 == 1)
-    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
-            && src0->type == GGML_TYPE_F32
-            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
-            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
-        ggml_tensor dst_vec = *dst;
-        dst_vec.ne[0] = ne11;
-        dst_vec.ne[1] = 1;
-        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
-        dst_vec.nb[2] = dst_vec.nb[1];
-        dst_vec.nb[3] = dst_vec.nb[1];
-        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+
+    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * ids = dst->src[2];
+    if (src0 == nullptr || ids == nullptr || ids->type != GGML_TYPE_I32 || src0->ne[2] <= 0 ||
+            ids->ne[0] <= 0 || ids->ne[1] <= 0 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            static_cast<uint64_t>(ids->ne[0]) > SIZE_MAX / static_cast<uint64_t>(ids->ne[1])) {
         return false;
     }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
-        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+    const bool telemetry_is_decode = group->authority.legacy_telemetry_is_decode(ids->ne[1] == 1);
+    const size_t n_ids = static_cast<size_t>(ids->ne[0]) * static_cast<size_t>(ids->ne[1]);
+    if (n_ids == 0 || n_ids > SIZE_MAX / sizeof(int32_t)) {
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
-        return fold;
+
+    std::vector<char> ids_host_storage;
+    const ggml_cuda_moe_ids_host ids_host = ggml_cuda_moe_read_ids(ctx, ids, src0->name, ids_host_storage);
+    if (ids_host.bytes == nullptr) {
+        return false;
     }
-    if (use_mmq_few) {
-        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
-        return scale_fold;
-    }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
-        return scale_fold;
-    }
-    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
-        const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
-        const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
-        if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
-            return weight_scale != nullptr;
+    const int64_t n_experts = src0->ne[2];
+    std::vector<int32_t> expert_to_pos(static_cast<size_t>(n_experts), -1);
+    std::vector<int32_t> unique_experts;
+    unique_experts.reserve(std::min<int64_t>(n_experts, static_cast<int64_t>(n_ids)));
+    std::vector<int32_t> ids_values;
+    ids_values.reserve(n_ids);
+    for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+        for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+            int32_t expert = -1;
+            memcpy(&expert, ids_host.bytes->data() + i1 * ids_host.nb1 + i0 * ids_host.nb0, sizeof(expert));
+            if (expert < 0 || expert >= n_experts) {
+                return false;
+            }
+            ids_values.push_back(expert);
+            if (expert_to_pos[expert] < 0) {
+                expert_to_pos[expert] = static_cast<int32_t>(unique_experts.size());
+                unique_experts.push_back(expert);
+            }
         }
     }
-    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
-    return false;
-}
+    if (unique_experts.empty() || unique_experts.size() > static_cast<size_t>(INT32_MAX)) {
+        return false;
+    }
 
     ggml_cuda_moe_host_staging_runtime_capability runtime;
     if (!ggml_cuda_moe_host_staging_capability(dst, lease.capability(), unique_experts.size(), &runtime)) {
         return false;
     }
 
-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
-        return true;
+    const size_t expert_stride = src0->nb[2];
+    const int64_t row_remainder = src0->ne[0] % MATRIX_ROW_PADDING;
+    const size_t source_padding = ggml_is_quantized(src0->type) && row_remainder != 0 ?
+        ggml_row_size(src0->type, MATRIX_ROW_PADDING - row_remainder) : 0;
+    if (expert_stride == 0 || unique_experts.size() > (SIZE_MAX - source_padding) / expert_stride) {
+        return false;
     }
     const size_t staged_expert_bytes = unique_experts.size() * expert_stride;
     ggml_cuda_pool_alloc<char> scratch_experts(ctx.pool(), staged_expert_bytes + source_padding);
@@ -4057,88 +5117,245 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             scratch_experts.get() + staged_expert_bytes, 0, source_padding, ctx.stream()) == cudaSuccess;
     };
 
-    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                return false;
-            }
-        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+    bool dispatched = false;
+    bool split_staged = false;
+    if (runtime.mapping == GGML_CUDA_MMID_MAPPING_DIRECT) {
+        if (runtime.materialized_experts != static_cast<int64_t>(unique_experts.size())) {
+            return false;
+        }
+        if (!stage_full_source()) {
+            return false;
+        }
+        std::vector<int32_t> remapped_ids;
+        remapped_ids.reserve(n_ids);
+        for (int32_t expert : ids_values) {
+            remapped_ids.push_back(expert_to_pos[expert]);
+        }
+        ggml_cuda_pool_alloc<int32_t> scratch_ids(ctx.pool(), n_ids);
+        if (cudaMemcpyAsync(
+                scratch_ids.get(), remapped_ids.data(), n_ids * sizeof(int32_t),
+                cudaMemcpyHostToDevice, ctx.stream()) != cudaSuccess) {
             return false;
         }
 
-    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
-        return false;
+        ggml_tensor source_view = *src0;
+        source_view.ne[2] = unique_experts.size();
+        source_view.nb[3] = source_view.nb[2] * unique_experts.size();
+        source_view.data = scratch_experts.get();
+        ggml_tensor ids_view = *ids;
+        ids_view.data = scratch_ids.get();
+        ids_view.nb[0] = sizeof(int32_t);
+        ids_view.nb[1] = static_cast<size_t>(ids->ne[0]) * sizeof(int32_t);
+        ids_view.nb[2] = n_ids * sizeof(int32_t);
+        ids_view.nb[3] = ids_view.nb[2];
+
+        ggml_tensor * original_source = dst->src[0];
+        ggml_tensor * original_ids = dst->src[2];
+        dst->src[0] = &source_view;
+        dst->src[2] = &ids_view;
+        dispatched = ggml_cuda_mul_mat_id_impl(ctx, dst, use_mmq, nullptr, required_consumer);
+        dst->src[0] = original_source;
+        dst->src[2] = original_ids;
+    } else if (runtime.mapping == GGML_CUDA_MMID_MAPPING_SOURCE_MAP) {
+        if (runtime.materialized_experts != n_experts) {
+            return false;
+        }
+        const int n_slots = ggml_cuda_moe_cache_n_slots(cache);
+        if (n_slots <= 0) {
+            return false;
+        }
+        std::vector<int> split_slots(unique_experts.size(), -1);
+        std::vector<int32_t> wait_classes;
+        ggml_cuda_pool_alloc<uint32_t> stage_ready(ctx.pool());
+        int stage_ready_capacity = 0;
+        if (unique_experts.size() > static_cast<size_t>(n_slots) && ggml_cuda_moe_cache_can_overlap_staging(cache)) {
+            const size_t waves = 1 + (unique_experts.size() - 1) / static_cast<size_t>(n_slots);
+            if (waves >= static_cast<size_t>(INT32_MAX)) {
+                return false;
+            }
+            stage_ready_capacity = 1 + static_cast<int>(waves);
+            wait_classes.resize(unique_experts.size());
+            stage_ready.alloc(stage_ready_capacity);
+        }
+        int n_resident = 0;
+        int n_wait_classes = 1;
+        if (unique_experts.size() > static_cast<size_t>(n_slots) &&
+                src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_NVFP4) {
+            const int min_resident = n_slots / 6 + (n_slots % 6 != 0);
+            split_staged = ggml_cuda_moe_cache_prepare_split_staging(
+                cache, host_sources.data(), static_cast<int>(unique_experts.size()), expert_stride, source_padding, min_resident,
+                split_slots.data(), wait_classes.empty() ? nullptr : wait_classes.data(), &n_resident,
+                scratch_experts.get(), stage_ready.get(), stage_ready_capacity, &n_wait_classes, ctx.stream(),
+                telemetry_is_decode);
+        }
+
+        std::vector<int32_t> expert_source(static_cast<size_t>(n_experts), -1);
+        if (split_staged) {
+            int n_misses = 0;
+            std::vector<int32_t> expert_wait_class;
+            if (!wait_classes.empty()) {
+                expert_wait_class.assign(static_cast<size_t>(n_experts), -1);
+            }
+            for (size_t i = 0; i < unique_experts.size(); ++i) {
+                const int32_t expert = unique_experts[i];
+                expert_source[expert] = split_slots[i] >= 0 ? split_slots[i] : n_slots + n_misses++;
+                if (!expert_wait_class.empty()) {
+                    expert_wait_class[expert] = wait_classes[i];
+                }
+            }
+            if (n_resident <= 0 || n_misses <= 0 || n_resident + n_misses != static_cast<int>(unique_experts.size())) {
+                (void) ggml_cuda_moe_cache_release_split_slots(
+                    cache, split_slots.data(), static_cast<int>(split_slots.size()), ctx.stream());
+                return false;
+            }
+
+            ggml_tensor source_view = *src0;
+            source_view.data = ggml_cuda_moe_cache_slot_ptr(cache, 0);
+            const ggml_cuda_mul_mat_id_host_route host_route = {
+                ids_host.bytes->data(), ids_host.nb0, ids_host.nb1, expert_source.data(),
+                scratch_experts.get(), n_slots, n_misses,
+                expert_wait_class.empty() ? nullptr : expert_wait_class.data(), n_wait_classes, stage_ready.get(),
+            };
+            ggml_tensor * original_source = dst->src[0];
+            dst->src[0] = &source_view;
+            dispatched = ggml_cuda_mul_mat_id_impl(ctx, dst, use_mmq, &host_route, required_consumer);
+            dst->src[0] = original_source;
+            const bool staging_finished = stage_ready.get() == nullptr ||
+                ggml_cuda_moe_cache_finish_split_staging(cache, ctx.stream());
+            const bool slots_released = ggml_cuda_moe_cache_release_split_slots(
+                cache, split_slots.data(), static_cast<int>(split_slots.size()), ctx.stream());
+            dispatched = dispatched && staging_finished && slots_released;
+        } else {
+            if (!stage_full_source()) {
+                return false;
+            }
+            for (size_t i = 0; i < unique_experts.size(); ++i) {
+                expert_source[unique_experts[i]] = i;
+            }
+            ggml_tensor source_view = *src0;
+            source_view.data = scratch_experts.get();
+            const ggml_cuda_mul_mat_id_host_route host_route = {
+                ids_host.bytes->data(), ids_host.nb0, ids_host.nb1, expert_source.data(),
+            };
+            ggml_tensor * original_source = dst->src[0];
+            dst->src[0] = &source_view;
+            dispatched = ggml_cuda_mul_mat_id_impl(ctx, dst, use_mmq, &host_route, required_consumer);
+            dst->src[0] = original_source;
+        }
     }
 
     if (!split_staged && !ggml_cuda_moe_cache_mark_used(cache, ctx.stream())) {
         return false;
     }
-
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    if (!dispatched) {
         return false;
     }
     owner->record_host_staged_op(split_staged);
     return true;
 }
 
-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
-static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * ids  = dst->src[2];
+// Cached path for mul_mat_id when experts live in CUDA_MoE_Cached (CPU pinned)
+// memory. Iteration 2: persistent per-device LRU slot pool. Hot experts stay
+// GPU-resident across calls so subsequent acquires of the same expert hit the
+// cache and skip the H2D copy.
+//
+// Steps:
+//   1. D2H the routing decision (ids tensor); recognized sibling expert
+//      matrices reuse it only within one FFN group.
+//   2. Get-or-create the backend owner's cache, slot_size = this op's expert stride.
+//      If a cache exists with a different slot size, fall back to per-op
+//      staging (the iteration-1 path) for this op.
+//   3. For each unique expert touched by ids, call acquire(host_ptr) ->
+//      slot_id. Hits return the existing slot (no copy); misses pick the LRU
+//      slot, copy this expert's slab from CPU pinned memory into it on the
+//      compute stream, and update bookkeeping. Build expert_id -> slot_id map.
+//   4. Build a remapped ids tensor where each entry is the expert's *slot
+//      index in the cache pool* rather than its original expert id.
+//   5. Build a synthetic src0 that points at the cache slot pool (so the
+//      kernel reads `slot_pool + slot_id * stride`, which is exactly the
+//      expert's resident copy).
+//   6. Swap synthetics into dst, call the impl, restore.
+//
+// Cache misses cost one cudaMemcpyAsync per slab (slot_size bytes on PCIe).
+// Cache hits cost zero PCIe traffic; only the kernel reads the resident slot.
+static void ggml_cuda_mul_mat_id_cached(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const ggml_cuda_moe_group_call_lease * authority) {
+    const int64_t op_start_us = ggml_time_us();
+    ggml_tensor * src0 = dst->src[0];   // experts in CPU pinned
+    ggml_tensor * ids  = dst->src[2];   // routing decision
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    cudaStream_t stream = ctx.stream();
+    const bool   single_row = ids->ne[1] * ids->ne[2] == 1;
+    const bool   telemetry_is_decode = authority != nullptr ?
+        authority->legacy_telemetry_is_decode(single_row) : single_row;
+    const bool   use_mmq = ggml_cuda_moe_use_mmq(src0, dst->src[1]->ne[2]);
+    auto * owner = ctx.moe_grouped_context;
+    auto owner_lease = owner != nullptr ? owner->begin_legacy_operation() : ggml_cuda_moe_legacy_operation_lease{};
+    auto * leased_owner = owner_lease ? owner : nullptr;
+    const uint32_t top_k = ids->ne[0] > 0 && ids->ne[0] <= UINT32_MAX ? static_cast<uint32_t>(ids->ne[0]) : 1;
+    auto cache_lease = leased_owner != nullptr ? leased_owner->acquire_legacy_cache(src0, nullptr, authority, stream, top_k) : ggml_cuda_moe_legacy_cache_lease{};
+    ggml_cuda_moe_cache * cache = cache_lease.get();
 
-    GGML_TENSOR_BINARY_OP_LOCALS
+    std::vector<char> ids_host_storage;
+    const ggml_cuda_moe_ids_host ids_host = ggml_cuda_moe_read_ids(ctx, ids, src0->name, ids_host_storage);
+    const std::vector<char> * ids_host_bytes = ids_host.bytes;
+    const size_t ids_host_nb0 = ids_host.nb0;
+    const size_t ids_host_nb1 = ids_host.nb1;
+    const size_t ids_host_nb2 = ids_host.nb2;
+    const uint64_t ids_d2h_time_us = ids_host.d2h_time_us;
+    const uint64_t ids_d2h_sync_count = ids_host.d2h_sync_count;
+    const bool ids_cache_hit = ids_host.cache_hit;
+    const bool ids_group_pending = ids_host.group_pending;
+    const size_t expert_stride = src0->nb[2];
 
-    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-
-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
-        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
-    ggml_cuda_mm_fusion_args_host fusion = {};
-    if (scale_fold) {
-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    if (cache == nullptr) {
+        ggml_cuda_mul_mat_id_staged(
+            ctx, dst, *ids_host_bytes, ids_host_nb0, ids_host_nb1, ids_host_nb2,
+            single_row, telemetry_is_decode, false, nullptr, leased_owner, ids_cache_hit);
+        return;
     }
 
-    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
-        // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
-        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+    // 3. First pass: count unique experts referenced by this op. If the
+    //    count exceeds the cache's slot count, eviction would happen
+    //    mid-op and orphan earlier acquires in our local map (we would
+    //    record expert E0 -> slot 0 but a later acquire of E18 evicts E0
+    //    from slot 0 to make room, leaving our map stale). Detect this
+    //    and stage instead so the kernel reads correct data.
+    const int64_t n_experts_total = src0->ne[2];
+    const int64_t ids_ne0 = ids->ne[0];
+    const int64_t ids_ne1 = ids->ne[1];
+    const int64_t ids_ne2 = ids->ne[2];
 
-        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-                if (ne2 <= mmvq_mmid_max) {
-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
-                    return fold;
+    // Single dedup pass: build unique_eids with -2 sentinel for "seen".
+    // If we exceed the cache's slot count, fall back to staging.
+    const int slot_capacity = ggml_cuda_moe_cache_n_slots(cache);
+    std::vector<int32_t> expert_to_slot(n_experts_total, -1);
+    std::vector<int32_t> unique_eids;
+    unique_eids.reserve(std::min<int64_t>(n_experts_total, 64));
+    bool overflow = false;
+    for (int64_t i2 = 0; i2 < ids_ne2 && !overflow; ++i2) {
+        for (int64_t i1 = 0; i1 < ids_ne1 && !overflow; ++i1) {
+            for (int64_t i0 = 0; i0 < ids_ne0 && !overflow; ++i0) {
+                const int32_t eid = *(const int32_t *)(ids_host_bytes->data()
+                    + i2*ids_host_nb2 + i1*ids_host_nb1 + i0*ids_host_nb0);
+                GGML_ASSERT(eid >= 0 && eid < n_experts_total);
+                if (expert_to_slot[eid] == -2) continue;
+                if ((int)unique_eids.size() >= slot_capacity) {
+                    overflow = true;
+                    break;
                 }
-            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
-                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                return false;
+                expert_to_slot[eid] = -2;
+                unique_eids.push_back(eid);
             }
         }
     }
 
-        if (use_mmq_few) {
-            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
-            return false;
-        }
-
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
-            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
-            return scale_fold;
-        }
-
-        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
-            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            return false;
+    if (overflow) {
+        if (ids_group_pending && leased_owner != nullptr) {
+            leased_owner->prefetch_legacy_siblings(
+                cache_lease, unique_eids.data(), (int) unique_eids.size(), telemetry_is_decode);
         }
         // More unique experts than the cache can hold simultaneously.
         // Stage so no slot gets overwritten mid-op.
@@ -4148,24 +5365,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 
-    // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
-    GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
-    cudaStream_t stream = ctx.stream();
-
-    GGML_ASSERT(nb12 % nb11 == 0);
-    GGML_ASSERT(nb2  % nb1  == 0);
-
-    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
-        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
-    const ggml_type type_dst_sorted  = GGML_TYPE_F32;
-    const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
-    const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
+    const bool compact_mmvq = !single_row && ggml_cuda_moe_use_compact_mmvq(dst, slot_capacity);
+    const bool compact_source = single_row || compact_mmvq;
 
     const int64_t acquire_start_us = ggml_time_us();
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
+    if (leased_owner != nullptr) {
+        leased_owner->prefetch_legacy_siblings(
+            cache_lease, unique_eids.data(), (int) unique_eids.size(), telemetry_is_decode);
+    }
 
     // 5. Reset sentinels and acquire each unique expert on this tensor's cache.
     //    Acquires issue H2D on the cache's dedicated copy stream so they
@@ -4184,9 +5392,20 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     + i2*ids_host_nb2 + i1*ids_host_nb1 + i0*ids_host_nb0);
                 if (expert_to_slot[eid] >= 0) continue;
 
-    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    // one more row than slots, the zero row of the skipped slots (id -1)
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
+                const void * host_ptr = src_base + (size_t)eid * expert_stride;
+                int slot = ggml_cuda_moe_cache_acquire(
+                    cache, host_ptr, expert_stride, copy_stream, telemetry_is_decode, false, true);
+                if (slot < 0) {
+                    any_cache_failure = true;
+                    break;
+                }
+                expert_to_slot[eid] = slot;
+                pinned_slots.push_back(slot);
+            }
+            if (any_cache_failure) break;
+        }
+        if (any_cache_failure) break;
+    }
 
     if (any_cache_failure) {
         ggml_cuda_moe_cache_release_slots(cache, pinned_slots.data(), (int) pinned_slots.size());
@@ -4200,17 +5419,31 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const uint64_t acquire_time_us = (uint64_t) (ggml_time_us() - acquire_start_us);
     uint64_t copy_wait_event_time_us = 0;
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= -1 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
-                    // break;
+    // Compute stream must wait for all pending H2D copies on copy_stream
+    // before reading the slot pool. Use an event to express the dependency.
+    {
+        const int64_t event_start_us = ggml_time_us();
+        cudaEvent_t copy_done;
+        CUDA_CHECK(cudaEventCreateWithFlags(&copy_done, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventRecord(copy_done, copy_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, copy_done, 0));
+        CUDA_CHECK(cudaEventDestroy(copy_done));
+        copy_wait_event_time_us = (uint64_t) (ggml_time_us() - event_start_us);
+    }
+
+    void * pool_d = ggml_cuda_moe_cache_slot_ptr(cache, 0);
+    uint64_t remap_time_us = 0;
+    if (compact_source) {
+        const int64_t remap_start_us = ggml_time_us();
+        const size_t ids_total_elems = (size_t)ids_ne0 * ids_ne1 * ids_ne2;
+        std::vector<int32_t> remapped_ids_host;
+        remapped_ids_host.reserve(ids_total_elems);
+        for (int64_t i2 = 0; i2 < ids_ne2; ++i2) {
+            for (int64_t i1 = 0; i1 < ids_ne1; ++i1) {
+                for (int64_t i0 = 0; i0 < ids_ne0; ++i0) {
+                    const int32_t eid = *(const int32_t *)(ids_host_bytes->data()
+                        + i2*ids_host_nb2 + i1*ids_host_nb1 + i0*ids_host_nb0);
+                    remapped_ids_host.push_back(expert_to_slot[eid]);
                 }
             }
         }
@@ -4308,18 +5541,99 @@ static inline void ggml_cuda_moe_shadow_probe(
     if (registry == nullptr || !is_mmid) {
         return;
     }
-    // the skipped slots have no sorted row, they take the zero row after the sorted rows
-    const int64_t ne_sorted = ids_to_sorted_host.size();
-    GGML_ASSERT(ne_sorted <= ne_get_rows);
-    ids_to_sorted_host.resize(ne_get_rows);
-    for (int32_t & id : ids_from_sorted_host) {
-        if (id < 0) {
-            id = ne_sorted;
-        }
+    if (execution != nullptr) {
+        (void) execution->find(mmid_node, nullptr);
     }
-    if (ne_sorted < ne_get_rows) {
-        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+    ggml_cuda_moe_shadow_probe_registered(*registry, weight, ids, fusion);
+}
+
+static bool ggml_cuda_moe_group_views(
+        const ggml_cuda_moe_graph_group_dispatch & group,
+        const ggml_cuda_moe_graph_binding & binding,
+        const ggml_tensor * weight,
+        ggml_tensor & bank_view,
+        ggml_tensor & ids_view) {
+    if (group.state != GGML_CUDA_MOE_GRAPH_GROUP_GROUPED_ACTIVE || weight == nullptr ||
+            binding.role < GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_GATE_WEIGHT ||
+            binding.role > GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_DOWN_WEIGHT ||
+            binding.slot_index >= GGML_BACKEND_MOE_CANDIDATE_MAX_BANKS || group.remapped_ids == nullptr) {
+        return false;
     }
+    if (group.bank_data[binding.slot_index] == nullptr) {
+        return false;
+    }
+    bank_view = *weight;
+    bank_view.data = const_cast<void *>(group.bank_data[binding.slot_index]);
+    bank_view.ne[2] = group.n_slots;
+    bank_view.nb[3] = bank_view.nb[2] * group.n_slots;
+    ids_view = *group.key.ids.tensor;
+    ids_view.data = const_cast<int32_t *>(group.remapped_ids);
+    ids_view.nb[0] = sizeof(int32_t);
+    ids_view.nb[1] = ids_view.ne[0] * sizeof(int32_t);
+    ids_view.nb[2] = ids_view.nb[1] * ids_view.ne[1];
+    ids_view.nb[3] = ids_view.nb[2] * ids_view.ne[2];
+    return true;
+}
+
+static bool ggml_cuda_moe_grouped_mmvq(
+        const ggml_cuda_moe_graph_group_dispatch * group,
+        const ggml_cuda_moe_graph_binding & binding) {
+    if (group == nullptr || group->capabilities == nullptr || binding.slot_index >= group->key.n_banks) {
+        return false;
+    }
+    const auto & capability = group->capabilities[binding.slot_index];
+    return capability.reason == GGML_CUDA_MMID_CAPABILITY_OK &&
+        capability.equivalence_reason == GGML_CUDA_MMID_CAPABILITY_OK &&
+        capability.consumer == GGML_CUDA_MMID_CONSUMER_MMVQ;
+}
+
+static bool ggml_cuda_moe_grouped_b1_scale_fusion(
+        const ggml_cuda_moe_graph_group_dispatch * group,
+        const ggml_cuda_moe_graph_binding & binding) {
+    return group != nullptr && group->key.layout == GGML_BACKEND_MOE_CANDIDATE_LAYOUT_SEPARATE &&
+        group->key.n_banks == 3 && group->key.ids.ne[1] == 1 && group->key.ids.ne[2] == 1 && group->key.ids.ne[3] == 1 &&
+        (binding.role == GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_GATE_WEIGHT ||
+            binding.role == GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_UP_WEIGHT ||
+            binding.role == GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_DOWN_WEIGHT) &&
+        ggml_cuda_moe_grouped_mmvq(group, binding) &&
+        group->capabilities[binding.slot_index].source_type == GGML_TYPE_NVFP4;
+}
+
+static bool ggml_cuda_moe_group_scale_view(
+        const ggml_cuda_moe_graph_group_dispatch & group,
+        const ggml_cuda_moe_graph_binding & binding,
+        const ggml_tensor * scale,
+        ggml_tensor & scale_view) {
+    if (group.state != GGML_CUDA_MOE_GRAPH_GROUP_GROUPED_ACTIVE || !ggml_cuda_moe_grouped_b1_scale_fusion(&group, binding) ||
+            group.n_auxiliary_shadows != 3 || group.n_slots == 0 || scale == nullptr) {
+        return false;
+    }
+    const uint32_t scale_role = binding.role == GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_GATE_WEIGHT ?
+        GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_GATE_SCALE :
+        binding.role == GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_UP_WEIGHT ?
+            GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_UP_SCALE : GGML_BACKEND_MOE_CANDIDATE_BANK_ROLE_DOWN_SCALE;
+    uint32_t auxiliary_index = 0;
+    while (auxiliary_index < group.n_auxiliary_shadows &&
+            (group.auxiliary_roles[auxiliary_index] != scale_role || group.auxiliary_tensors[auxiliary_index] != scale)) {
+        ++auxiliary_index;
+    }
+    if (auxiliary_index == group.n_auxiliary_shadows || group.auxiliary_data[auxiliary_index] == nullptr ||
+            scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) || ggml_n_dims(scale) != 1 ||
+            ggml_nelements(scale) != group.capabilities[binding.slot_index].n_experts) {
+        return false;
+    }
+    scale_view = *scale;
+    scale_view.data = const_cast<float *>(group.auxiliary_data[auxiliary_index]);
+    scale_view.ne[0] = group.n_slots;
+    scale_view.ne[1] = 1;
+    scale_view.ne[2] = 1;
+    scale_view.ne[3] = 1;
+    scale_view.nb[0] = sizeof(float);
+    scale_view.nb[1] = group.n_slots * sizeof(float);
+    scale_view.nb[2] = scale_view.nb[1];
+    scale_view.nb[3] = scale_view.nb[2];
+    return true;
+}
 
 static uint32_t ggml_cuda_moe_bias_role(uint32_t weight_role) {
     switch (weight_role) {
@@ -4383,14 +5697,7 @@ static bool ggml_cuda_mul_mat_id(
         return false;
     }
 
-    // only the slots that are not skipped have a sorted row
-    if (ne_sorted > 0) {
-        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
-            ne10, nb11, nb12, nb13,
-            ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-            ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    ggml_cuda_moe_shadow_probe(ctx, execution, dst, src0, dst->src[2]);
 
     if (group != nullptr && group->state == GGML_CUDA_MOE_GRAPH_GROUP_HOST_STAGED_ARMED) {
         const auto result = ctx.moe_grouped_context->prepare_host_staged_group(group, binding, dst, ctx.stream());
@@ -4478,11 +5785,14 @@ static bool ggml_cuda_mul_mat_id(
         });
     }
 
-    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
-        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
-        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-        nb1, nb2, nb3, stream);
-    return false;
+    if (src0_cached) {
+        const auto * authority = group != nullptr && group->authority ? &group->authority :
+            (execution != nullptr ? execution->find_authority(dst) : nullptr);
+        ggml_cuda_mul_mat_id_cached(ctx, dst, authority);
+        return true;
+    }
+    ggml_cuda_mul_mat_id_impl(ctx, dst, true);
+    return true;
 }
 
 // epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
@@ -4582,7 +5892,10 @@ static bool ggml_cuda_compute_forward(
     }
     switch (dst->op) {
         case GGML_OP_CUSTOM:
-            return ggml_cuda_staged_input_compute(ctx, dst);
+            if (ggml_cuda_staged_input_supports(dst)) {
+                return ggml_cuda_staged_input_compute(ctx, dst);
+            }
+            return ggml_cuda_op_internal(ctx, dst);
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
             break;
@@ -4836,14 +6149,16 @@ static bool ggml_cuda_compute_forward(
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT: {
-                const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
-                if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
+                ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+                if (ggml_get_src_scale(dst, 0) != NULL) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
         case GGML_OP_MUL_MAT_ID: {
-                const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
-                if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
+                if (!ggml_cuda_mul_mat_id(ctx, dst, execution)) {
+                    return false;
+                }
+                if (ggml_get_src_scale(dst, 0) != NULL) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
@@ -5017,11 +6332,6 @@ static bool ggml_cuda_compute_forward(
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
-            break;
-        case GGML_OP_CUSTOM:
-            if (!ggml_cuda_op_internal(ctx, dst)) {
-                return false;
-            }
             break;
         default:
             return false;
@@ -5285,6 +6595,97 @@ static ggml_cuda_graph::node_properties ggml_cuda_graph_node_properties(const gg
     return prop;
 }
 
+bool ggml_backend_cuda_graph_reset(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, [] {
+        return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0;
+    });
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+    cuda_ctx->next_graph_eviction_time = 0;
+    cuda_ctx->last_graph_use_time      = 0;
+#endif
+    cuda_ctx->stream_context().reset();
+    return true;
+}
+
+static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes <= 0) {
+        return 0;
+    }
+    uint64_t key = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    auto mix = [&key](uint64_t v) {
+        key = (key ^ v) * 0x100000001b3ull;
+    };
+    mix(cgraph->n_nodes);
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        mix(cgraph->nodes[0]->ne[d]);
+        mix(cgraph->nodes[cgraph->n_nodes - 1]->ne[d]);
+    }
+    return key;
+}
+
+static void ggml_cuda_moe_clear_graph_coverage(ggml_cuda_graph * graph) {
+    graph->moe_graph_plan.reset();
+    graph->moe_coverage_nodes = nullptr;
+    graph->moe_coverage_epoch = 0;
+    graph->moe_coverage_mmid_fingerprint = 0;
+    graph->moe_coverage_n_nodes = 0;
+    graph->moe_coverage_mmid_count = 0;
+}
+
+void ggml_backend_cuda_context::certify_moe_graph(ggml_cgraph * cgraph) {
+    ggml_cuda_moe_graph_span span;
+    if (moe_grouped_context == nullptr || cgraph == nullptr ||
+            !ggml_cuda_moe_graph_span_bounds(cgraph->nodes, cgraph->n_nodes, &span)) {
+        return;
+    }
+    const uint64_t key = ggml_cuda_graph_get_key(cgraph);
+    uint32_t coverage_mmid_count = 0;
+    uint64_t coverage_mmid_fingerprint = 0;
+    const uint64_t coverage_epoch = moe_grouped_context->certify_graph_coverage(
+        cgraph, &coverage_mmid_count, &coverage_mmid_fingerprint);
+    ggml_cuda_graph * graph = cuda_graph(key);
+    ggml_cuda_moe_clear_graph_coverage(graph);
+    if (coverage_epoch == 0) {
+        return;
+    }
+    graph->moe_coverage_nodes = cgraph->nodes;
+    graph->moe_coverage_epoch = coverage_epoch;
+    graph->moe_coverage_mmid_fingerprint = coverage_mmid_fingerprint;
+    graph->moe_coverage_n_nodes = cgraph->n_nodes;
+    graph->moe_coverage_mmid_count = coverage_mmid_count;
+}
+
+bool ggml_backend_cuda_context::recover_moe_graph(ggml_cgraph * cgraph, ggml_cuda_graph * graph) {
+    if (graph == nullptr) {
+        return false;
+    }
+    ggml_cuda_moe_clear_graph_coverage(graph);
+    if (moe_grouped_context == nullptr || cgraph == nullptr) {
+        return false;
+    }
+    uint64_t coverage_epoch = 0;
+    uint32_t coverage_mmid_count = 0;
+    uint64_t coverage_mmid_fingerprint = 0;
+    if (!moe_grouped_context->recover_graph_coverage(
+            cgraph, &coverage_epoch, &coverage_mmid_count, &coverage_mmid_fingerprint)) {
+        return false;
+    }
+    graph->moe_coverage_nodes = cgraph->nodes;
+    graph->moe_coverage_epoch = coverage_epoch;
+    graph->moe_coverage_mmid_fingerprint = coverage_mmid_fingerprint;
+    graph->moe_coverage_n_nodes = cgraph->n_nodes;
+    graph->moe_coverage_mmid_count = coverage_mmid_count;
+    return true;
+}
+
 static ggml_cuda_graph_property_probe ggml_cuda_graph_probe_properties(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph * cgraph) {
@@ -5470,7 +6871,28 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static int ggml_cuda_get_graph_stream(const ggml_cuda_stream_context & stream_ctx, const ggml_tensor * node) {
+    int stream = 0;
+    for (const auto & entry : stream_ctx.concurrent_events) {
+        const auto it = entry.second.stream_mapping.find(node);
+        if (it == entry.second.stream_mapping.end()) {
+            continue;
+        }
+        if (stream != 0 && stream != it->second) {
+            return -1;
+        }
+        stream = it->second;
+    }
+    return stream;
+}
+
+static cudaStream_t ggml_cuda_moe_graph_stream(void * data, const ggml_tensor * node) {
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(data);
+    const int stream = ggml_cuda_get_graph_stream(cuda_ctx->stream_context(), node);
+    return stream >= 0 ? cuda_ctx->stream(cuda_ctx->device, stream) : nullptr;
+}
+
+static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key, ggml_cuda_moe_graph_execution * moe_execution) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -6781,7 +8203,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 
     switch (op->op) {
         case GGML_OP_CUSTOM:
-            return ggml_cuda_staged_input_supports(op);
+            return ggml_cuda_staged_input_supports(op) || ggml_cuda_internal_op_supported(op);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -7356,8 +8778,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
-        case GGML_OP_CUSTOM:
-            return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;

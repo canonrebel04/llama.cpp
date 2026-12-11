@@ -35,7 +35,6 @@ public:
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
                      bool   offload,
-llama_memory_placement_options placement,
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,

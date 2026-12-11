@@ -828,10 +828,7 @@ void ggml_cuda_flash_attn_ext_vec_partial_case_impl(
     constexpr int ncols = 1;
     constexpr int nthreads = 128;
     constexpr int nwarps = nthreads/WARP_SIZE;
-    const bool compact_causal_prefix = mask && mask->type == GGML_TYPE_I64;
-    fattn_kernel_t kernel = compact_causal_prefix
-        ? flash_attn_ext_vec<D, ncols, type_K, type_V, use_logit_softcap, true>
-        : flash_attn_ext_vec<D, ncols, type_K, type_V, use_logit_softcap, false>;
+    fattn_kernel_t kernel = flash_attn_ext_vec<D, ncols, type_K, type_V, use_logit_softcap, false, false>;
 
     float scale = 1.0f;
     float max_bias = 0.0f;
@@ -853,10 +850,10 @@ void ggml_cuda_flash_attn_ext_vec_partial_case_impl(
     const dim3 threads(WARP_SIZE, nwarps, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(kernel, launch_params,
-        (const char *) Q->data,
+        (const float2 *) Q->data,
         (const char *) K->data,
         (const char *) V->data,
-        mask ? (const char *) mask->data : nullptr,
+        mask ? (const half *) mask->data : nullptr,
         nullptr, // sinks
         nullptr, // KV_max
         nullptr, // KV_rows: the partial path is not used with kv_rows (see the caller)
@@ -867,7 +864,8 @@ void ggml_cuda_flash_attn_ext_vec_partial_case_impl(
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], K->nb[1], K->nb[2], K->nb[3],
         V->nb[1], V->nb[2], V->nb[3],
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0);
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        fattn_bias_indexed{});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -887,18 +885,6 @@ void ggml_cuda_flash_attn_ext_vec_partial_case(
         ggml_cuda_flash_attn_ext_vec_partial_case_impl<
             D, type_K, type_V, true>(ctx, dst, partial_dst, partial_meta, nparts);
     }
-}
-
-template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
-static fattn_kernel_t get_fattn_vec_kernel(const ggml_tensor * dst) {
-#ifdef GGML_CUDA_COMPACT_CAUSAL_MASK
-    if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I64) {
-        return flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true>;
-    }
-#else
-    GGML_UNUSED(dst);
-#endif
-    return flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false>;
 }
 
 template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>

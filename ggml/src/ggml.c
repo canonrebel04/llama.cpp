@@ -1396,7 +1396,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1514,7 +1514,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6908,6 +6908,41 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     return result;
 }
 
+bool ggml_gated_delta_net_validate(const struct ggml_tensor * tensor) {
+    if (tensor == NULL || tensor->op != GGML_OP_GATED_DELTA_NET) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (tensor->src[i] == NULL || tensor->src[i]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    if (tensor->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * q     = tensor->src[0];
+    const struct ggml_tensor * k     = tensor->src[1];
+    const struct ggml_tensor * v     = tensor->src[2];
+    const struct ggml_tensor * g     = tensor->src[3];
+    const struct ggml_tensor * beta  = tensor->src[4];
+    const struct ggml_tensor * state = tensor->src[5];
+    const int64_t s_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+    const int64_t H_k      = q->ne[1];
+    if (!ggml_are_same_shape(q, k)) {
+        return false;
+    }
+    if (q->ne[0] != s_v || q->ne[2] != n_tokens || q->ne[3] <= 0 || n_seqs % q->ne[3] != 0 || H_k <= 0 || H % H_k != 0 ||
+        (g->ne[0] != 1 && g->ne[0] != s_v) || g->ne[1] != H || g->ne[2] != n_tokens || g->ne[3] != n_seqs ||
+        beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != n_tokens || beta->ne[3] != n_seqs ||
+        state->ne[0] != s_v || state->ne[1] != s_v || state->ne[2] != H || state->ne[3] != n_seqs) {
+        return false;
+    }
+    return true;
+}
+
 struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -6934,6 +6969,7 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * state,
         int64_t               K) {
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+}
 
 // ggml_turbo_wht
 
@@ -6967,7 +7003,6 @@ struct ggml_tensor * ggml_turbo_wht(
     return result;
 }
 
-}
 
 // ggml_lightning_indexer
 

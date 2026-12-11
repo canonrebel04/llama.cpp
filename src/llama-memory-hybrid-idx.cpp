@@ -68,7 +68,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, llama_memory_placement_options{}, "idx_");
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -138,6 +138,13 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
     return std::make_unique<llama_memory_hybrid_idx_context>(this);
+}
+
+llama_memory_context_ptr llama_memory_hybrid_idx::init_reserve(uint32_t n_kv) {
+    return std::make_unique<llama_memory_hybrid_idx_context>(
+            this,
+            get_mem_attn()->init_reserve(n_kv),
+            mem_idx == nullptr ? nullptr : mem_idx->init_reserve(n_kv));
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
@@ -504,6 +511,18 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
+}
+
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
+        llama_memory_hybrid_idx * mem,
+      llama_memory_context_ptr   ctx_attn,
+      llama_memory_context_ptr   ctx_idx) :
+    llama_memory_hybrid_context(mem),
+    mem(mem),
+    ns_ubatch(mem->get_mem_idx() == nullptr ?
+        std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
+    ctx_idx(std::move(ctx_idx)) {
+    GGML_UNUSED(ctx_attn);
 }
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(

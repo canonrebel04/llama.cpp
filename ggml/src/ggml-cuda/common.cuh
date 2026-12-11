@@ -1571,6 +1571,8 @@ struct ggml_cuda_stream_context;
 
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
+class ggml_cuda_moe_grouped_context;
+struct ggml_cuda_moe_ids_cache_state;
 
 struct ggml_backend_cuda_context {
     int device;

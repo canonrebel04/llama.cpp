@@ -140,7 +140,7 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
-        llama_memory_placement_options placement,
+        llama_memory_placement_options placement = {},
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
                           size_t kv_stream_stage_bytes = 0,

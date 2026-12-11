@@ -153,9 +153,9 @@ llama_model_fuse3::graph<iswa>::graph(const llm_graph_params & params) :
 
     auto build_dense_feed_forward = [this](ggml_tensor * cur, int il) -> ggml_tensor * {
         return build_ffn(cur,
-            model.layers[il].ffn_up, NULL, NULL,
-            model.layers[il].ffn_gate, NULL, NULL,
-            model.layers[il].ffn_down, NULL, NULL,
+            model.layers[il].ffn_up, NULL,
+            model.layers[il].ffn_gate, NULL,
+            model.layers[il].ffn_down, NULL,
             NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     };
 
@@ -293,7 +293,7 @@ llama_model_fuse3::graph<iswa>::graph(const llm_graph_params & params) :
                           attn_factor, beta_fast, beta_slow);
 
         cur = build_attn(inp_attn,
-                model.layers[il].wo, NULL, model.layers[il].wo_s,
+                model.layers[il].wo, NULL,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
 
         return cur;
@@ -414,7 +414,7 @@ llama_model_fuse3::graph<iswa>::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     if (!cparams.embeddings) {
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        cur = build_lora_mm(model.output, cur);
         cb(cur, "result_output", -1);
         res->t_logits = cur;
     }

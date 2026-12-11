@@ -643,8 +643,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 }
 
 llm_graph_input_rs::llm_graph_input_rs(const llama_memory_recurrent_context * mctx) :
-        mctx(mctx),
-        snapshot_mode(mctx->get_snapshot_mode()) {
+        mctx(mctx) {
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
@@ -2833,8 +2832,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+    const llama_moe_cache_lookup cache = this->moe_cache == nullptr ? llama_moe_cache_lookup{} :
+        this->moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2994,49 +2993,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = nullptr;
-    if (use_moe_packs) {
-        // fork: MoE expert packs: one complete FFN chain per residency side. Each
-        // chain is unbroken so the scheduler never splices CPU ops between GPU
-        // ops (that migrates the hot pack weights to CPU every layer). Skipped
-        // (-1) rows are zero and swiglu(0,0) = 0, so the two chain outputs are
-        // disjoint and one add reconstructs the exact single-tensor result.
-        auto fold_act = [&](ggml_tensor * key, ggml_tensor * activation) {
-            // hot-pack tensors are runtime copies; look the fold up on the original weight
-            ggml_tensor * folded = build_hadamard_input(key, activation);
-            return folded != activation ? folded : build_hadamard_fold(key, activation);
-        };
-        auto build_pack_chain = [&](ggml_tensor * w_gate, ggml_tensor * w_up, ggml_tensor * w_down, ggml_tensor * ids,
-                                    ggml_tensor * k_gate, ggml_tensor * k_up, ggml_tensor * k_down) {
-            ggml_tensor * gate = ggml_mul_mat_id(ctx0, w_gate, fold_act(k_gate, cur), ids);
-            gate->op_params[GGML_MUL_MAT_ID_SKIP_IDS_PARAM] = 1; // ids may contain -1
-            ggml_tensor * up_p = ggml_mul_mat_id(ctx0, w_up, fold_act(k_up, cur), ids);
-            up_p->op_params[GGML_MUL_MAT_ID_SKIP_IDS_PARAM] = 1;
-            ggml_tensor * act = ggml_swiglu_split(ctx0, gate, up_p);
-            ggml_tensor * down = ggml_mul_mat_id(ctx0, w_down, fold_act(k_down, act), ids);
-            down->op_params[GGML_MUL_MAT_ID_SKIP_IDS_PARAM] = 1;
-            return down;
-        };
-
-        // cold chain is built first so its nodes precede the hot chain in the
-        // graph: the scheduler then emits [cold split, hot split] and, with
-        // async CPU splits, computes the cold chain on a worker while the
-        // hot chain (which has no CPU inputs) runs concurrently on the GPU.
-        // pinning the merge to CPU keeps it out of the hot split so the hot
-        // split stays free of cross-backend inputs.
-        ggml_tensor * cold = build_pack_chain(gate_exps, up_exps, down_exps, ids_cold, gate_exps, up_exps, down_exps);
-        cb(cold, "ffn_moe_down_cold", il);
-
-        ggml_tensor * hot = build_pack_chain(moe_cache->ffn_gate_exps_hot, moe_cache->ffn_up_exps_hot, moe_cache->ffn_down_exps_hot, ids_hot, gate_exps, up_exps, down_exps);
-        cb(hot, "ffn_moe_down_hot", il);
-
-        experts = ggml_add(ctx0, cold, hot);
-        cb(experts, "ffn_moe_down", il);
-        // decode-size batches only: for large (prefill) batches the CPU merge
-        // and its per-layer activation copies cost more than the overlap hides
-        if (cparams.sched_async_cpu && n_tokens <= 8) {
-            ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
-        }
-    } else if (cache.slots == nullptr) {
+    if (cache.slots == nullptr) {
         experts = build_experts(cur, selected_experts, nullptr, true);
     } else {
         experts = this->moe_cache->build_experts(*this, cache, cur, selected_experts,
@@ -4518,7 +4475,7 @@ static std::unique_ptr<llm_graph_input_attn_k_dsa> build_attn_inp_k_dsa_impl(
     {
         inp->self_k_idxs_lid = mctx_cur->get_lid()->build_input_k_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_lid.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams, true);
+        inp->self_attn_mask_lid.raw = build_attn_inp_kq_mask(ctx0, mctx_cur->get_lid(), ubatch, cparams);
 
         inp->self_k_rot_lid = mctx_cur->get_lid()->get_k_rot();
     }
@@ -4922,7 +4879,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid(bool allow_
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), is_reserve, allow_compact_kq_mask);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
@@ -4933,7 +4890,7 @@ llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), is_reserve);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

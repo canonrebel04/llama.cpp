@@ -22,88 +22,9 @@
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V>
 void ggml_cuda_flash_attn_ext_mma_turbo_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * KQV = dst;
-    const int id = ggml_cuda_get_device();
-    const int cc = ggml_cuda_info().devices[id].cc;
-
-    constexpr int ncols = ncols1 * ncols2;
-
-    const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
-    const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
-    const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
-    const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
-
-    // turbo path is always single-stage synchronous (nstages forced to 0 in the kernel).
-    const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
-    const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
-    const int nwarps         = nthreads / warp_size_host;
-
-    // turbo4 never aliases V onto K.
-    constexpr bool V_is_K_view = false;
-
-    const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(nbatch_K2 + 4,  nbatch_V2 + 4) * sizeof(half2);
-    const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
-    const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
-    const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
-
-    const size_t nbytes_shared_KV = nbytes_shared_KV_1stage;
-
-    // q4_0/q8_0: packed raw-row staging buffer placed after the (16-byte padded) mask tile.
-    constexpr bool   is_q_kv            = type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q8_0;
-    const size_t     nbytes_shared_mask_p = is_q_kv ? GGML_PAD(nbytes_shared_mask, 16) : nbytes_shared_mask;
-    const size_t     nbytes_shared_stage  = is_q_kv ?
-        16 + (size_t) nbatch_fa * std::max(fattn_q_row_bytes<type_K, DKQ>(), fattn_q_row_bytes<type_V, DV>()) : 0;
-
-    const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
-        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask_p + nbytes_shared_stage) :
-                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask_p + nbytes_shared_stage);
-
-    float logit_softcap;
-    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
-#ifdef GGML_CUDA_COMPACT_CAUSAL_MASK
-    const bool compact_causal_prefix = KQV->src[3] && KQV->src[3]->type == GGML_TYPE_I64;
-#else
-    constexpr bool compact_causal_prefix = false;
-#endif
-
-#if defined(GGML_USE_HIP)
-    using fattn_kernel_ptr_t = const void*;
-#else
-    using fattn_kernel_ptr_t = fattn_kernel_t;
-#endif // defined(GGML_USE_HIP)
-    fattn_kernel_t fattn_kernel;
-    if (logit_softcap == 0.0f) {
-        constexpr bool use_logit_softcap = false;
-        fattn_kernel = get_fattn_mma_f16_kernel<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /*use_sparse=*/false, type_K, type_V>(compact_causal_prefix);
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[2][GGML_CUDA_MAX_DEVICES] = {{false}};
-        if (!shared_memory_limit_raised[compact_causal_prefix][id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[compact_causal_prefix][id] = true;
-        }
-#endif // !defined(GGML_USE_MUSA)
-    } else {
-        constexpr bool use_logit_softcap = true;
-        fattn_kernel = get_fattn_mma_f16_kernel<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, /*use_sparse=*/false, type_K, type_V>(compact_causal_prefix);
-
-#if !defined(GGML_USE_MUSA)
-        static bool shared_memory_limit_raised[2][GGML_CUDA_MAX_DEVICES] = {{false}};
-        if (!shared_memory_limit_raised[compact_causal_prefix][id]) {
-            CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            shared_memory_limit_raised[compact_causal_prefix][id] = true;
-        }
-#endif // !defined(GGML_USE_MUSA)
-    }
-
-    // need_f16_K = need_f16_V = false: launch_fattn does NOT convert turbo bytes to f16;
-    // the kernel receives raw quantized KV + the true byte pitch. stream_k = true.
-    launch_fattn<DV, ncols1, ncols2>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa,
-         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/true, /*use_sparse=*/false, warp_size_host);
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("mma_turbo fused path disabled after upstream fattn-mma-f16 merge; route via fattn-vec");
 }
 
 

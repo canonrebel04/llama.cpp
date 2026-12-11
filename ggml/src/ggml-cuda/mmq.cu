@@ -296,8 +296,9 @@ static void ggml_cuda_mul_mat_q_impl(
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
             if (convrot) {
+                GGML_ASSERT(src1->type == GGML_TYPE_F32);
                 ggml_cuda_convrot_quantize_mmq_q8_1(
-                    src1_d, src1_q8_1.get(), ne10, s11, s12, s13,
+                    (const float *) src1->data, src1_q8_1.get(), ne10, s11, s12, s13,
                     ne10_padded, ne11, ne12, ne13, stream);
             } else if (use_native_fp4) {
                 static constexpr size_t align_float8 = 32;

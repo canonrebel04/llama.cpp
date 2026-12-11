@@ -371,7 +371,7 @@ static bool target_verification_intent_valid(
         for (uint32_t offset = 0; offset < intent->verification_span; ++offset) {
             const auto & row = batch.tokens[first + offset];
             if (row.id == LLAMA_TOKEN_NULL || row.has_embd || row.has_state ||
-                    row.embd_row >= 0 || row.state_row >= 0 || row.decision_order != 0 ||
+                    row.embd_row >= 0 || row.state_row >= 0 || row.span != 0 ||
                     row.seq_ids.size() != 1 || *row.seq_ids.begin() != seq_id ||
                     !verification_position_matches(head.pos[0], offset, row.pos[0]) || !row.output) {
                 return false;
@@ -924,12 +924,6 @@ llama_context::llama_context(
 
     cparams.flash_attn                         = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.flash_attn_causal_prefix_supported = false;
-    cparams.fused_lid = true;
-    // fork: keep the fused Lightning Indexer auto-probe enabled (fork default). Upstream turned the
-    // probe off in #27877 and always assumes the fused op; with the probe on, a layer whose backend
-    // lacks GGML_OP_LIGHTNING_INDEXER (e.g. Vulkan/SYCL today) falls back to the non-fused graph on
-    // the same device instead of bouncing the op to the CPU. Cost: one extra graph_reserve at init.
-    cparams.auto_flid = true;
     cparams.auto_fa                            = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
@@ -1754,12 +1748,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
-    }
-
-    if (cparams.auto_flid) {
-        LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
-        resolve(llm_fused_op_lid_probe, cparams.fused_lid);
-        cparams.auto_flid = false;
     }
 
     if (cparams.auto_fhc) {
@@ -5682,9 +5670,9 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.w_scales    =*/ &model.w_scales,
         /*.hadamard_rotations =*/&model.hadamard_rotations,
         /*.hadamard_inverses  =*/&model.hadamard_inverses,
-        /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
