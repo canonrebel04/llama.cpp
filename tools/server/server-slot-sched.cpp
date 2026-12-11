@@ -3,8 +3,6 @@
 #include "common.h"
 #include "llama.h"
 #include "log.h"
-#include "server-speculative-replay.h"
-#include "speculative.h"
 
 #include <algorithm>
 
@@ -12,7 +10,7 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool force_ckpt) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -24,7 +22,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold && !force_ckpt) {
+    if (pos_min < pos_min_thold) {
         return res;
     }
 
@@ -83,11 +81,7 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(
-        const server_prompt & prompt,
-        size_t state_size_tgt,
-        size_t state_size_dft,
-        std::vector<uint8_t> state_mtp) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -104,7 +98,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
         checkpoints_size += ckpt->size();
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + state_mtp.size() + checkpoints_size;
+    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -164,28 +158,27 @@ server_prompt_cache_state * server_prompt_cache::alloc(
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
-            /*.mtp  =*/ std::move(state_mtp),
         },
     });
 
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot) {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    int lcp_best = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
-    float f_keep_best = is_empty ? -1.0f : float(lcp_best) / prompt.tokens.size(); // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
+    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
+    float f_sim_best  = float(lcp) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-    auto it_best = states.end();
+    auto it_best = states.cend();
 
     // find the most similar cached prompt, that would also preserve the most context
-    for (auto it = states.begin(); it != states.end(); ++it) {
+    for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
@@ -206,19 +199,38 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
-            lcp_best    = lcp_cur;
+            lcp         = lcp_cur;
 
             it_best = it;
         }
     }
 
-    if (it_best != states.end()) {
+    if (it_best != states.cend()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    }
 
+    return it_best;
+}
+
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    int lcp = 0;
+
+    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+}
+
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    int lcp_best = 0;
+
+    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+
+    // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+    const auto it_best = states.erase(it_found, it_found);
+
+    if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
         {
-            auto & data = it_best->data.main;
+            const auto & data = it_best->data.main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -227,13 +239,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                 return false;
             }
-
-            data.clear();
-            data.shrink_to_fit();
         }
 
         {
-            auto & data = it_best->data.drft;
+            const auto & data = it_best->data.drft;
 
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);
@@ -245,26 +254,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                data.clear();
-                data.shrink_to_fit();
             }
-        }
-
-        {
-            auto & data = it_best->data.mtp;
-
-            // the MTP state is always rewritten, an empty one clears it
-            if (!server_restore_mtp_slot_state(data, [&](const std::vector<uint8_t> & state) {
-                    return common_speculative_set_mtp_state(spec, id_slot, state);
-                })) {
-                SRV_ERR("failed to restore MTP prompt state for slot %d\n", id_slot);
-
-                return false;
-            }
-
-            data.clear();
-            data.shrink_to_fit();
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
@@ -350,7 +340,7 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const {
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
@@ -421,7 +411,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret != nullptr) {
-            const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size();
+            // empty slot: nothing to keep, avoid 0/0
+            const float f_keep = ret->prompt->tokens.size() > 0 ?
+                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
@@ -453,7 +445,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     }
 
     // cache prompts only for the tasks that reuse them
-    update_cache = update_cache && !task.is_stateless();
+    if (prompt_cache == nullptr || task.is_stateless()) {
+        return { ret->id, false };
+    }
+
+    // the checks above only tell if the outgoing state is worth saving
+    // the cache can still hold a better start for this task, so ask it
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
 
     return { ret->id, update_cache };
 }

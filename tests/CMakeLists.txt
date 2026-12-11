@@ -182,9 +182,6 @@ set(LLAMA_CONTEXT_TEST_SRC
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
-    llama_build(test-recurrent-state-rollback.cpp)
-    target_compile_definitions(test-recurrent-state-rollback PRIVATE LLAMA_TEST_RECURRENT_INTERNALS)
-
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
@@ -230,9 +227,6 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
-    llama_test(test-llama-archs NAME test-phase-aware-workspace LABEL main ARGS --test-phase-workspace)
-    llama_test(test-llama-archs NAME test-live-context-workspace LABEL main ARGS --test-live-context-workspace)
-    llama_test(test-llama-archs NAME test-speculative-limits LABEL main ARGS --test-speculative-limits)
 endif()
 
 llama_build(test-llama-archs.cpp)
@@ -245,9 +239,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
     llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
-        ARGS --models "${FP8_MODEL_DIR}" --kv)
-    set_tests_properties(test-fp8-requantize test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-models)
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
+    set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -262,11 +262,6 @@ llama_test(
 set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
-
-if (TARGET test-recurrent-state-rollback)
-    llama_test(test-recurrent-state-rollback LABEL main ARGS -m "${MODEL_DIR}")
-    set_tests_properties(test-recurrent-state-rollback PROPERTIES FIXTURES_REQUIRED generate-models)
-endif()
 
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
@@ -361,53 +356,25 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-if (NOT BUILD_SHARED_LIBS)
-    llama_build_and_test(test-kv-stream-plan.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-stream-plan.cpp)
-    target_include_directories(test-kv-stream-plan PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-kv-stream-config.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-stream-config.cpp)
-    target_include_directories(test-kv-stream-config PRIVATE ${PROJECT_SOURCE_DIR}/src)
-endif()
-llama_build_and_test(test-kv-stream-softmax.cpp llama-kv-stream-softmax.cpp)
-if (GGML_CUDA)
-    llama_build_and_test(
-        test-kv-stream-bench-config.cpp
-        ${PROJECT_SOURCE_DIR}/tools/kv-stream-bench/kv-stream-bench-config.cpp)
-    target_include_directories(test-kv-stream-bench-config PRIVATE ${PROJECT_SOURCE_DIR}/tools/kv-stream-bench)
-    llama_build_and_test(test-kv-stream-cuda-buffer.cpp LABEL cuda)
-    target_include_directories(test-kv-stream-cuda-buffer PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
-    # The test exits 77 when no CUDA device is present (e.g. a CUDA build run
-    # on a GPU-less CI runner). ctest only treats that as a skip when
-    # SKIP_RETURN_CODE says so; without it the skip is recorded as a failure.
-    set_tests_properties(test-kv-stream-cuda-buffer PROPERTIES SKIP_RETURN_CODE 77)
-    llama_build_and_test(test-kv-stream-cuda-attn.cpp LABEL cuda)
-    target_include_directories(test-kv-stream-cuda-attn PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
-    llama_build_and_test(test-kv-stream-cuda-set-rows.cpp LABEL cuda)
-    target_include_directories(test-kv-stream-cuda-set-rows PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
-endif()
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
-llama_build_and_test(test-speculative-adaptive.cpp)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
-
-llama_build_and_test(test-moe-cache-fit.cpp)
 if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # calls the Metal backend's graph optimizer and fusion table directly
-    llama_build_and_test(test-metal-graph-optimize.cpp LABEL "main behavior backend" LINK ggml ggml-metal)
+    llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
-if (GGML_RPC AND UNIX AND NOT GGML_BACKEND_DL)
-    target_compile_definitions(test-backend-ops PRIVATE GGML_TEST_RPC)
-    target_link_libraries(test-backend-ops PRIVATE ggml-rpc)
-    llama_test(test-backend-ops NAME test-backend-ops-rpc-gdn-rejection LABEL main ARGS --rpc-gdn-rejection)
-    set_tests_properties(test-backend-ops-rpc-gdn-rejection PROPERTIES TIMEOUT 15)
-endif()
+
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -434,7 +401,6 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
-    llama_build_and_test(test-iqk-row-meta.cpp  LABEL "main behavior")
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
@@ -446,6 +412,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -473,9 +441,6 @@ get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
-# TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
-llama_build_and_test(test-turbo-quant.c LABEL "turbo")
-
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
@@ -488,37 +453,4 @@ llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
-endif()
-
-# This test uses internal symbols that are not exported from Windows DLLs.
-#
-# The test sources are plain C++ (no device kernels, only host-side cudaMalloc /
-# cudaMemcpyAsync calls), so it does not require enable_language(CUDA) in
-# this directory scope. CUDA headers + libcudart come in via CUDA::cudart.
-if (GGML_CUDA AND NOT GGML_BACKEND_DL AND TARGET ggml-cuda AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
-    find_package(CUDAToolkit REQUIRED)
-    add_executable(test-moe-cache
-        test-moe-cache.cpp
-        test-moe-cache-fixtures.cpp
-        test-moe-cache-registry.cpp
-        test-moe-cache-plans.cpp
-        test-moe-cache-graphs.cpp
-        test-moe-cache-dispatch.cpp
-        test-moe-cache-mmid.cpp
-        test-moe-cache-staging.cpp
-        test-moe-cache-multigpu.cpp
-    )
-    target_compile_features(test-moe-cache PRIVATE cxx_std_17)
-    target_link_libraries(test-moe-cache PRIVATE llama ggml-cuda ggml-base CUDA::cudart)
-    target_include_directories(test-moe-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
-    add_test(NAME test-moe-cache COMMAND test-moe-cache)
-    add_test(NAME test-moe-cache-layer COMMAND test-moe-cache --grouped-layer-only)
-    set_tests_properties(test-moe-cache-layer PROPERTIES LABELS "main")
-    add_test(NAME test-moe-cache-multigpu COMMAND test-moe-cache --grouped-multigpu-only)
-    set_tests_properties(test-moe-cache-multigpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "main;multigpu")
-    set_property(TEST test-moe-cache PROPERTY LABELS "main")
-    # The test exits 77 when no CUDA device is present. ctest only treats that
-    # as a skip when SKIP_RETURN_CODE says so; without it, every CPU-only
-    # runner records the skip as a failure.
-    set_tests_properties(test-moe-cache PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()

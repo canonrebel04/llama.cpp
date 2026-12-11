@@ -91,84 +91,6 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
 #endif // GGML_SYCL_FA_ALL_QUANTS
 
-#ifdef GGML_SYCL_TURBO_QUANT
-    // Turbo KV cache type combos
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO2_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE( 64, GGML_TYPE_F16,       GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_F16,       GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_F16,       GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_F16,       GGML_TYPE_TURBO2_0)
-
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO3_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE( 64, GGML_TYPE_F16,       GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_F16,       GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_F16,       GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_F16,       GGML_TYPE_TURBO3_0)
-
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO4_0, GGML_TYPE_F16)
-    FATTN_VEC_CASE( 64, GGML_TYPE_F16,       GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_F16,       GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_F16,       GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_F16,       GGML_TYPE_TURBO4_0)
-
-    // q8_0 + turbo combos
-    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO2_0,  GGML_TYPE_Q8_0)
-
-    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO3_0,  GGML_TYPE_Q8_0)
-
-    FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_Q8_0,      GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0,  GGML_TYPE_Q8_0)
-    FATTN_VEC_CASE(512, GGML_TYPE_TURBO4_0,  GGML_TYPE_Q8_0)
-
-    // Cross-turbo K/V combos
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0)
-    FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0)
-#endif // GGML_SYCL_TURBO_QUANT
-
     GGML_ABORT("Not match KV type in vec");
 }
 
@@ -182,6 +104,26 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MKL      = 300,
 };
 
+
+static bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+#ifndef GGML_SYCL_FA_ALL_QUANTS
+            return false;
+#endif // GGML_SYCL_FA_ALL_QUANTS
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
 
 static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef SYCL_FLASH_ATTN
@@ -207,7 +149,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // The GQA-optimized TILE variant handles a trailing partial chunk (out-of-bounds
+    // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE.
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f;
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
@@ -215,6 +159,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
+    }
+
+    if (!ggml_sycl_fattn_kv_type_supported(K->type) || !ggml_sycl_fattn_kv_type_supported(V->type)) {
+        return BEST_FATTN_KERNEL_NONE;
     }
 
     // MKL path: XMX-accelerated GEMM for prompt processing (all KV cache types).
@@ -288,7 +236,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != 512) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (!gqa_opt_applies) {
+            // TILE only supports DKQ=576, DV=512 when gqa_ratio is a multiple of 4
+            if (!gqa_opt_applies || gqa_ratio % 4 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
@@ -296,56 +245,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
-    const bool K_is_turbo = (K->type == GGML_TYPE_TURBO2_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO4_0);
-    const bool V_is_turbo = (V->type == GGML_TYPE_TURBO2_0 || V->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_TURBO4_0);
-
-#ifndef GGML_SYCL_TURBO_QUANT
-    if (K_is_turbo || V_is_turbo) {
-        return BEST_FATTN_KERNEL_NONE;
-    }
-#endif // GGML_SYCL_TURBO_QUANT
-
 #ifndef GGML_SYCL_FA_ALL_QUANTS
-    if (K->type != V->type && !K_is_turbo && !V_is_turbo) {
+    if (K->type != V->type) {
         return BEST_FATTN_KERNEL_NONE;
     }
 #endif // GGML_SYCL_FA_ALL_QUANTS
-
-    switch (K->type) {
-        case GGML_TYPE_F32:
-        case GGML_TYPE_F16:
-        case GGML_TYPE_BF16:
-            break;
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-#ifndef GGML_SYCL_FA_ALL_QUANTS
-            return BEST_FATTN_KERNEL_NONE;
-#endif // GGML_SYCL_FA_ALL_QUANTS
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q8_0:
-            break;
-        case GGML_TYPE_TURBO2_0:
-        case GGML_TYPE_TURBO3_0:
-        case GGML_TYPE_TURBO4_0:
-            break;
-        default:
-            return BEST_FATTN_KERNEL_NONE;
-    }
-
-    if (V_is_turbo || K_is_turbo) {
-        if (Q->ne[0] > 512) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        // Cross-turbo K/V combos supported (turbo2<->turbo3, turbo2<->turbo4, turbo3<->turbo4)
-        if (K_is_turbo && !V_is_turbo && V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_Q8_0) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        if (V_is_turbo && !K_is_turbo && K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        // softcap+turbo is valid for D<=512: softcap is applied post-dot-product, independent of K/V quantization.
-    }
 
     if (mask && mask->ne[2] != 1) {
         return BEST_FATTN_KERNEL_NONE;
@@ -372,7 +276,15 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {
-                if (!gqa_opt_applies) {
+                // BMG, D=256: single-query decode runs materially faster on the vector
+                // kernel than on the GQA-optimized tile config (832 vs 1150 us at
+                // kv=65536, GQA4, B70-measured; +4..+18% end-to-end tg at 8k..64k
+                // context on spark2_5/qwen35 D=256 models). Other archs and head sizes
+                // keep the tile dispatcher's original preference.
+                const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
+                const bool vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
+                                         arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+                if (vec_decode || !gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             }
@@ -386,9 +298,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-    }
-    if (V_is_turbo || K_is_turbo) {
-        return BEST_FATTN_KERNEL_NONE;
     }
     return BEST_FATTN_KERNEL_TILE;
 }
@@ -522,10 +431,6 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_sycl_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
-}
-
-bool ggml_sycl_flash_attn_ext_needs_sync(int device, const ggml_tensor * dst) {
-    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MKL;
 }
 
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {

@@ -60,47 +60,14 @@ message(STATUS "HIP and hipBLAS found")
 file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
-file(GLOB   GGML_SOURCES_ROCM CONFIGURE_DEPENDS "../ggml-cuda/*.cu")
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-# Exclude D>=576 tile kernels: exceed HIP local memory limit (67584 > 65536)
-list(FILTER SRCS EXCLUDE REGEX "dkq640")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
+file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
-# TurboQuant KV cache FA-vec instances (fork); built regardless of GGML_CUDA_FA_QUANTS
-list(APPEND GGML_SOURCES_ROCM
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo3_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-q8_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo3_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-f16-turbo3_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-f16.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo2_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-q8_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo2_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-f16-turbo2_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-f16.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo2_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo3_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo4_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-q8_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo4_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-f16-turbo4_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-f16.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo3_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo4_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo2_0.cu
-    ../ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo4_0.cu)
-# kv-stream and fattn.cu still gate native quantized KV on this macro.
-if (GGML_CUDA_FA_ALL_QUANTS)
-    add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
-endif()
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
@@ -145,9 +112,6 @@ endif()
 if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
-
-# Fast math for HIP, like CUDA's -use_fast_math. Not -ffast-math: that implies -ffinite-math-only, which breaks ggml's INFINITY masking and produces NaNs.
-set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -funsafe-math-optimizations")
 
 if (NOT GGML_CUDA_FA)
     add_compile_definitions(GGML_CUDA_NO_FA)

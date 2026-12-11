@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import sys
 from collections import OrderedDict
@@ -25,7 +24,6 @@ if __name__ == "__main__":
 from gguf.constants import (
     GGML_MAX_DIMS,
     GGML_QUANT_SIZES,
-    GGML_ROW_META_SIZES,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
     GGUF_VERSION,
@@ -77,14 +75,6 @@ class ReaderField(NamedTuple):
                     else:
                         return [to_string(self.parts[idx]) for idx in indices] # type: ignore
                 else:
-                    # Fast path for single-chunk array parts (e.g. scalar arrays via _get_field_parts)
-                    if len(self.data) == 1:
-                        part = self.parts[self.data[0]]
-                        if isinstance(index_or_slice, int):
-                            return part[index_or_slice].item()
-                        else:
-                            return part[index_or_slice].tolist()
-
                     # FIXME: When/if _get_field_parts() support multi-dimensional arrays, this must do so too
 
                     # Check if it's unsafe to perform slice optimization on data
@@ -100,15 +90,14 @@ class ReaderField(NamedTuple):
                     #     return [pv for idx in self.data[optim_slice] for pv in self.parts[idx].tolist()][index_or_slice]
 
                     if isinstance(index_or_slice, int):
-                        return self.parts[self.data[index_or_slice]].item()
+                        return self.parts[self.data[index_or_slice]].tolist()[0]
                     else:
-                        # self.parts[idx] is a single-element numpy array for non-string types
-                        return [self.parts[idx].item() for idx in self.data[index_or_slice]]
+                        return [pv for idx in self.data[index_or_slice] for pv in self.parts[idx].tolist()]
 
             if main_type == GGUFValueType.STRING:
                 return to_string(self.parts[-1])
             else:
-                return self.parts[-1].item()
+                return self.parts[-1].tolist()[0]
 
         return None
 
@@ -147,8 +136,6 @@ class GGUFReader:
 
     def __init__(self, path: os.PathLike[str] | str, mode: Literal['r', 'r+', 'c'] = 'r'):
         self.data = np.memmap(path, mode = mode)
-        # Fast ndarray view to bypass memmap subclass __getitem__/__array_finalize__ overhead during repeated slicing
-        self._fast_data = self.data.view(type=np.ndarray)
         offs = 0
 
         # Check for GGUF magic
@@ -200,6 +187,8 @@ class GGUFReader:
             # Ensure alignment is a non-zero power of two
             if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
                 raise ValueError('Invalid alignment: must be a non-zero power of two')
+            if self.alignment > self.data.nbytes:
+                raise ValueError(f'Declared general.alignment ({self.alignment}) exceeds the size of the input file ({self.data.nbytes} bytes)')
         padding = offs % self.alignment
         if padding != 0:
             offs += int(self.alignment - padding)
@@ -220,14 +209,10 @@ class GGUFReader:
         self, offset: int, dtype: npt.DTypeLike, count: int = 1, override_order: None | Literal['I', 'S', '<'] = None,
     ) -> npt.NDArray[Any]:
         count = int(count)
-        # Performance optimization: use np.dtype to get itemsize instead of creating an empty array
-        dt = np.dtype(dtype)
-        end_offs = offset + dt.itemsize * count
-        arr = self._fast_data[offset:end_offs].view(dtype=dt)[:count]
-        order = self.byte_order if override_order is None else override_order
-        if order == 'I':
-            return arr
-        return arr.view(arr.dtype.newbyteorder(order))
+        itemsize = int(np.empty([], dtype = dtype).itemsize)
+        end_offs = offset + itemsize * count
+        arr = self.data[offset:end_offs].view(dtype=dtype)[:count]
+        return arr.view(arr.dtype.newbyteorder(self.byte_order if override_order is None else override_order))
 
     def _push_field(self, field: ReaderField, skip_sum: bool = False) -> int:
         if field.name in self.fields:
@@ -270,35 +255,25 @@ class GGUFReader:
             raw_itype = self._get(offs, np.uint32)
             offs += int(raw_itype.nbytes)
             alen = self._get(offs, np.uint64)
-            if int(alen[0]) > GGUF_MAX_ARRAY_ELEMENTS:
-                raise ValueError(f'Array length {int(alen[0])} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+            itype = raw_itype[0]
+            n_elems = int(alen[0])
+            if n_elems > GGUF_MAX_ARRAY_ELEMENTS:
+                raise ValueError(f'Array length {n_elems} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
             offs += int(alen.nbytes)
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
-
-            itype = raw_itype[0]
-            array_gtype = GGUFValueType(itype)
-            nptype = self.gguf_scalar_to_np.get(array_gtype)
-            count = int(alen[0])
-
-            # Fast path for flat arrays of scalar types: read the whole array with a single _get() call
-            if nptype is not None and count > 0:
-                types.append(array_gtype)
-                val = self._get(offs, nptype, count)
-                aparts.append(val)
-                data_idxs = [2]  # index of val within aparts; survives the idxs_offs shift in _build_fields
-                offs += int(val.nbytes)
-                return offs - orig_offs, aparts, data_idxs, types
-
-            # FIXME: Handle multi-dimensional arrays properly instead of flattening
-            for idx in range(count):
-                curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, itype)
-                if idx == 0:
-                    types += curr_types
-                idxs_offs = len(aparts)
-                aparts += curr_parts
-                data_idxs += (idx + idxs_offs for idx in curr_idxs)
-                offs += curr_size
+            if n_elems == 0:
+                types.append(GGUFValueType(itype))
+            else:
+                # FIXME: Handle multi-dimensional arrays properly instead of flattening
+                for idx in range(n_elems):
+                    curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, itype)
+                    if idx == 0:
+                        types += curr_types
+                    idxs_offs = len(aparts)
+                    aparts += curr_parts
+                    data_idxs += (idx + idxs_offs for idx in curr_idxs)
+                    offs += curr_size
             return offs - orig_offs, aparts, data_idxs, types
         # We can't deal with this one.
         raise ValueError(f'Unknown/unhandled field type {gtype}')
@@ -328,9 +303,13 @@ class GGUFReader:
         offset_tensor = self._get(offs, np.uint64)
         offs += int(offset_tensor.nbytes)
 
+        name = str(bytes(name_data), encoding = 'utf-8')
+        if '\0' in name:
+            raise ValueError(f'Tensor name {name!r} contains a NUL byte')
+
         return ReaderField(
             orig_offs,
-            str(bytes(name_data), encoding = 'utf-8'),
+            name,
             [name_len, name_data, n_dims, dims, raw_dtype, offset_tensor],
             [1, 3, 4, 5],
         )
@@ -340,6 +319,9 @@ class GGUFReader:
             orig_offs = offs
             kv_klen, kv_kdata = self._get_str(offs)
             offs += int(kv_klen.nbytes + kv_kdata.nbytes)
+            key = str(bytes(kv_kdata), encoding = 'utf-8')
+            if '\0' in key:
+                raise ValueError(f'Key {key!r} contains a NUL byte')
             raw_kv_type = self._get(offs, np.uint32)
             offs += int(raw_kv_type.nbytes)
             parts: list[npt.NDArray[Any]] = [kv_klen, kv_kdata, raw_kv_type]
@@ -348,7 +330,7 @@ class GGUFReader:
             parts += field_parts
             self._push_field(ReaderField(
                 orig_offs,
-                str(bytes(kv_kdata), encoding = 'utf-8'),
+                key,
                 parts,
                 [idx + idxs_offs for idx in field_idxs],
                 field_types,
@@ -375,15 +357,14 @@ class GGUFReader:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
             ggml_type = GGMLQuantizationType(raw_dtype[0])
-            # math.prod on Python ints prevents numpy uint64 overflow while keeping speed
-            dims_list = [int(dim) for dim in dims.tolist()]
-            n_elems = math.prod(dims_list)
-            np_dims = tuple(reversed(dims_list))
+            # use Python ints: np.prod on uint64 wraps silently on overflow
+            n_elems = 1
+            for dim in dims.tolist():
+                n_elems *= int(dim)
+            np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
-            if ggml_type in GGML_ROW_META_SIZES and dims_list:
-                n_bytes += GGML_ROW_META_SIZES[ggml_type] * (n_elems // dims_list[0])
-            data_offs = int(start_offs + offset_tensor[0])
+            data_offs = start_offs + int(offset_tensor[0])
             if data_offs + n_bytes > self.data.nbytes:
                 raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')
             item_type: npt.DTypeLike

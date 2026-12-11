@@ -7,9 +7,6 @@
 #include "models.h"
 
 void llama_model_laguna::load_arch_hparams(llama_model_loader & ml) {
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast, false);
-    ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_SLOW, hparams.yarn_beta_slow, false);
-
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -188,8 +185,6 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
-        // residual-stream capture for speculative drafters (EAGLE3 / DFlash)
-        res->t_layer_inp[il] = inpL;
         const int64_t n_head_il   = hparams.n_head(il);
         const int64_t n_head_kv_il = hparams.n_head_kv(il);
 
@@ -227,10 +222,10 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
 
             cur = has_swa
                 ? build_attn(inp_attn_iswa,
-                        NULL, NULL, NULL,    // o_proj deferred until after gating
+                        NULL, NULL,    // o_proj deferred until after gating
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
                 : build_attn(inp_attn_kv,
-                        NULL, NULL, NULL,
+                        NULL, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
@@ -256,16 +251,13 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
             }
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
-            cb(cur, "attn_o_proj", il);
-        }
+            if (il == n_layer - 1 && inp_out_ids) {
+                cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            }
 
-        // When unmasked nextn extraction is on (DFlash needs the pre-norm
-        // hidden state for every token), defer the output-row gather to
-        // after the final-norm capture below (qwen35 pattern).
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            cur = build_lora_mm(model.layers[il].wo, cur);
+            cb(cur, "attn_o_proj", il);
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
@@ -289,17 +281,14 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il,
-                    nullptr, nullptr,
-                    nullptr, nullptr, nullptr,
-                    nullptr, nullptr, 1e-5f, &model.layers[il]); // selected_experts_in, post_exp_norm, post_exp_norm_eps, moe_cache
+                    il);
             cb(moe_out, "ffn_moe_out", il);
 
             // Always-on shared expert, summed in parallel.
             ggml_tensor * ffn_shexp = build_ffn(cur,
-                    model.layers[il].ffn_up_shexp,   NULL, NULL,
-                    model.layers[il].ffn_gate_shexp, NULL, NULL,
-                    model.layers[il].ffn_down_shexp, NULL, NULL,
+                    model.layers[il].ffn_up_shexp,   NULL,
+                    model.layers[il].ffn_gate_shexp, NULL,
+                    model.layers[il].ffn_down_shexp, NULL,
                     NULL,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
@@ -309,9 +298,9 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
         } else {
             // Dense FFN for the leading n_layer_dense_lead layers (XS.2: 1, M.1: 3)
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    model.layers[il].ffn_gate, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    model.layers[il].ffn_up,   NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    model.layers[il].ffn_down, NULL,
                     NULL,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
@@ -326,18 +315,7 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
     }
 
     cur = inpL;
-
-    // pre-final-norm residual stream: the DFlash drafter's last capture point
-    // ("input of layer n_layer" in the training convention)
-    cb(cur, "h_nextn", -1);
-    res->t_h_nextn = cur;
-
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
-
-    if (!cparams.embeddings_nextn_masked && inp_out_ids) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-    }
-
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 

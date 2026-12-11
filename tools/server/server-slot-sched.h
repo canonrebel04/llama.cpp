@@ -7,8 +7,6 @@
 #include <memory>
 #include <vector>
 
-struct common_speculative;
-
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
 
 // what a cached prompt can give to a new prompt
@@ -51,29 +49,18 @@ struct server_prompt {
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
-    // force_ckpt: the live state cannot be reused even if pos_min allows it (e.g. its MTP state belongs to a longer prompt)
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool force_ckpt = false) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 };
 
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
-    std::vector<uint8_t> mtp;
 
     size_t size() const {
-        return main.size() + drft.size() + mtp.size();
+        return main.size() + drft.size();
     }
 };
-
-template <class RestoreMain, class RestoreDraft, class RestoreMtp>
-bool server_prompt_cache_restore_data(
-        const server_prompt_data & data,
-        RestoreMain && restore_main,
-        RestoreDraft && restore_draft,
-        RestoreMtp && restore_mtp) {
-    return restore_main(data.main) && restore_draft(data.drft) && restore_mtp(data.mtp);
-}
 
 struct server_prompt_cache_state {
     server_prompt prompt;
@@ -108,21 +95,17 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(
-            const server_prompt & prompt,
-            size_t state_size_main,
-            size_t state_size_drft,
-            std::vector<uint8_t> state_mtp);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
+    // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+    // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    bool load(
-            server_prompt & prompt,
-            const server_tokens & tokens_new,
-            const std::vector<common_adapter_lora_info> & lora_new,
-            llama_context * ctx_tgt,
-            llama_context * ctx_dft,
-            common_speculative * spec,
-            int32_t id_slot);
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
+    // restore the result of find_better into the slot `id_slot`
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
 };
@@ -154,5 +137,6 @@ struct server_slot_sched {
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
     // lora: the lora config of the task
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const;
+    // prompt_cache: nullptr if disabled
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
 };

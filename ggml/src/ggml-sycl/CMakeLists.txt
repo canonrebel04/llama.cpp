@@ -212,29 +212,17 @@ if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
 
-option(GGML_SYCL_SCALAR_MMQ "Force scalar MMQ tile sizes (for B70 without XMX kernels)" OFF)
-if (GGML_SYCL_SCALAR_MMQ)
-    add_compile_definitions(GGML_SYCL_SCALAR_MMQ)
-endif()
-
-option(GGML_SYCL_TURBO_QUANT "Enable dispatch to TurboQuant KV cache FA kernels" ON)
-if (GGML_SYCL_TURBO_QUANT)
-    add_compile_definitions(GGML_SYCL_TURBO_QUANT)
-endif()
-
-# fork: GGML_SYCL_SCALAR_MMQ also turns off the XMX paths (it used to undefine SYCL_USE_XMX)
-if (GGML_SYCL_SUPPORT_XMX AND NOT GGML_SYCL_SCALAR_MMQ)
+if (GGML_SYCL_SUPPORT_XMX)
     add_compile_definitions(GGML_SYCL_SUPPORT_XMX)
 endif()
 
-option(GGML_SYCL_SG32 "Use sub-group size 32 on Intel GPU (experimental)" OFF)
+if (GGML_SYCL_XMX_EMULATION)
+    # xmx-compat.hpp: dpas and joint_matrix in software, so kernels run on devices without their XMX shape
+    add_compile_definitions(GGML_SYCL_XMX_EMULATION)
+endif()
 
 if (GGML_SYCL_TARGET STREQUAL "INTEL")
-    if (GGML_SYCL_SG32)
-        add_compile_definitions(GGML_SYCL_WARP_SIZE=32)
-    else()
-        add_compile_definitions(GGML_SYCL_WARP_SIZE=16)
-    endif()
+    add_compile_definitions(GGML_SYCL_WARP_SIZE=16)
     # With AOT the option goes to ocloc inside -options (see GGML_SYCL_DEVICE_ARCH below): a bare
     # -Xs hands it to ocloc as a command-line flag, which fails the device link.
     if (NOT GGML_SYCL_DEVICE_ARCH)

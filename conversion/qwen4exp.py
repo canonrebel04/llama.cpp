@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Callable, Iterable, cast
+import json
+from typing import Iterable, cast
 
 import torch
 from torch import Tensor
@@ -13,7 +14,9 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -21,15 +24,19 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     Shares the Qwen3.5 gated delta net and interleaved mrope, and adds three things:
     hyper-connections in place of every layer norm, QSA sparse attention on the full
     attention layers, and PLE n-gram hash embeddings on a single layer.
-
-    The checkpoint also carries a NextN/MTP draft head under `mtp.*`, exported as a
-    trailing block; pass --no-nextn to leave it out.
     """
 
     model_arch = gguf.MODEL_ARCH.QWEN4EXP
 
     # the MTP head: one full-attention QSA block after the trunk, fed by the trunk's hc-wide residual
     supports_mtp_export = True
+
+    # MTP tensors the shared Qwen remapper does not know
+    _MTP_EXTRA = {
+        "fc_embedding":           "nextn_fc_embedding",
+        "fc_hidden":              "nextn_fc_hidden",
+        "hyper_connection_mixer": "nextn_hc_head",
+    }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -50,42 +57,46 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
                 self._ple_scale = float(scale[0])
         super().dequant_model()
 
-    # _QwenMtpMixin renames mtp.layers.0.* to the trailing block index, so the head reuses the
-    # existing qwen4exp mappings; only the two pieces below differ.
-    _MTP_MIXER_PREFIX = "mtp.hyper_connection_mixer."
+    def set_vocab(self):
+        # no tokenizer.json at the root: load the one in tokenizer-compat/
+        compat = self.dir_model / "tokenizer-compat"
+        if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
+            super().set_vocab()
+            return
+        dir_model = self.dir_model
+        self.dir_model = compat
+        try:
+            super().set_vocab()
+        finally:
+            self.dir_model = dir_model
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        res = super().get_vocab_base_pre(tokenizer)
+        # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+        tokenizer_json = self.dir_model / "tokenizer.json"
+        if res == "qwen35" and tokenizer_json.is_file():
+            with open(tokenizer_json, encoding="utf-8") as f:
+                if json.load(f).get("model", {}).get("ignore_merges"):
+                    res = "qwen4"
+        return res
+
+    def _has_fp8_source_scale(self, name: str) -> bool:
+        if ".ngram_embedding.shard_" in name:
+            prefix = name.split(".ngram_embedding.shard_")[0]
+            return prefix + ".ngram_embedding.weight_scale" in self.model_tensors or self._ple_scale is not None
+        return super()._has_fp8_source_scale(name)
 
     @classmethod
     def filter_tensors(cls, item):
-        # unindexed in the checkpoint, per-block in the GGUF
         name, gen = item
-        if name.startswith("model." + cls._MTP_MIXER_PREFIX):
-            name = name.replace("model.", "", 1)
-        if name.startswith(cls._MTP_MIXER_PREFIX):
+        part = name.split(".")[1] if name.startswith("mtp.") else None
+        if part in cls._MTP_EXTRA:
             if cls.no_mtp:
                 return None
             assert cls._original_block_count is not None
-            return f"model.layers.{cls._original_block_count}.{name[len('mtp.'):]}", gen
-        return super().filter_tensors((name, gen))
-
-    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
-        # W_e@e + W_h@h == [W_e|W_h] @ concat(e, h), so fc_embedding and fc_hidden fuse into eh_proj
-        tensors = super().index_tensors(remote_hf_model_id=remote_hf_model_id)
-
-        emb = tensors.pop("mtp.fc_embedding.weight", None)
-        hid = tensors.pop("mtp.fc_hidden.weight", None)
-        if emb is None and hid is None:
-            return tensors
-        if emb is None or hid is None:
-            raise ValueError(
-                "the qwen4exp MTP combiner needs both mtp.fc_embedding.weight and "
-                "mtp.fc_hidden.weight; pass --no-nextn to convert without the draft head"
-            )
-
-        assert self._original_block_count is not None
-        # fc_embedding first: the graph concatenates the embedding ahead of the hidden state
-        name = f"model.layers.{self._original_block_count}.eh_proj.weight"
-        tensors[name] = lambda: torch.cat([emb(), hid()], dim=1)
-        return tensors
+            rest = name.split(".", 2)[2]
+            return f"model.layers.{cls._original_block_count}.{cls._MTP_EXTRA[part]}.{rest}", gen
+        return super().filter_tensors(item)
 
     def _read_hash_constants(self, suffix: str) -> list[int]:
         """Read an int64 PLE constant straight from the checkpoint.
@@ -117,14 +128,14 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         layer_types = hp["layer_types"]
         # the MTP block is a full-attention QSA layer too
         self.gguf_writer.add_attention_compress_ratios(
-            [ratio if layer_types[i] == "full_attention" else 0 for i in range(n_layer)]
+            [0 if layer_types[i] == "linear_attention" else ratio for i in range(n_layer)]
             + [ratio] * (self.block_count - n_layer)
         )
 
         # ple_layer_ids is 1-based in the HF config; empty means no n-gram table,
         # so emit no PLE keys rather than optional ones
         # the MTP head never reads PLE, so an MTP-only file carries none of it
-        ple_layers = [i - 1 for i in hp["ple_layer_ids"]]
+        ple_layers = [i - 1 for i in hp.get("ple_layer_ids") or []]
         if not ple_layers or self.mtp_only:
             return
         self.gguf_writer.add_ple_layers(ple_layers)
@@ -274,7 +285,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration", "Qwen4ForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""
