@@ -6723,12 +6723,32 @@ static ggml_cuda_graph_property_probe ggml_cuda_graph_probe_properties(
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid &&
         execution_semantic_key == graph->execution_semantic_key &&
-        kv_stream_generation == previous_kv_stream_generation) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+        kv_stream_generation == previous_kv_stream_generation &&
+        (int) graph->node_props.size() == cgraph->n_nodes) {
+        bool ptrs_match = true;
+        for (int i = 0; ptrs_match && i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            const auto & prop = graph->node_props[i];
+            // a stable uid does not mean the id buffer is the one the captured kernel writes
+            if (prop.node.data != node->data) {
+                ptrs_match = false;
+                break;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                void * src_data = node->src[j] ? node->src[j]->data : nullptr;
+                if (prop.node_src_data_ptrs[j] != src_data) {
+                    ptrs_match = false;
+                    break;
+                }
+            }
         }
-        GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
-        return {false, true};
+        if (ptrs_match) {
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+            }
+            return {false, true};
+        }
+        return {true, false};
     }
 
     if (execution_semantic_key != graph->execution_semantic_key ||
