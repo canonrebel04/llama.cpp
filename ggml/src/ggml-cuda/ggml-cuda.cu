@@ -7339,6 +7339,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
 #ifdef USE_CUDA_GRAPH
+    // [TAG_FA_F16_CUDA_GRAPHS] default: no graph will be captured for this cgraph
+    cuda_ctx->fa_f16_use_pool = false;
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     if (graph->is_enabled()) {
@@ -7352,31 +7354,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             graph_property_uid_match = property_probe.uid_match;
             moe_property_hint = graph_properties_changed ?
                 GGML_CUDA_MOE_GRAPH_PROPERTIES_CHANGED : GGML_CUDA_MOE_GRAPH_PROPERTIES_UNCHANGED;
-
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!graph_properties_changed) {
-                    graph->warmup_complete = true;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    }
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
-                }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (graph_properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                    }
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instances.empty();
-                }
-            }
         }
     }
 #endif // USE_CUDA_GRAPH
@@ -7474,7 +7451,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             // Warmup: need at least 2 calls with no property change on the 2nd call
             if (!graph_properties_changed) {
                 graph->warmup_complete = true;
-                GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                }
                 use_cuda_graph = true;
                 cuda_graph_update_required = true;
             }
@@ -7482,7 +7461,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         } else if (graph_properties_changed) {
             // Properties changed - reset warmup, execute directly until stable again
             graph->warmup_complete = false;
-            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+            }
         } else {
             use_cuda_graph = true;
             cuda_graph_update_required = graph->instances.empty();
