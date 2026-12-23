@@ -35,22 +35,13 @@ uint fa_block_elems(uint ty) {
 // QUANT_R_MMQ for FA-eligible K types. Q4_*/Q5_* store two nibbles per byte
 // (R==2); Q8_0 stores one byte per element (R==1). Used to derive the number
 // of int32s per 32-element block on the MMQ K path: ints_per_block == 8 / R.
-uint fa_quant_r_mmq(uint ty) {
-    switch (ty) {
-        case GGML_TYPE_Q4_0: return uint(QUANT_R_Q4_0);
-        case GGML_TYPE_Q4_1: return uint(QUANT_R_Q4_1);
-        case GGML_TYPE_Q5_0: return uint(QUANT_R_Q5_0);
-        case GGML_TYPE_Q5_1: return uint(QUANT_R_Q5_1);
-        case GGML_TYPE_Q8_0: return uint(QUANT_R_Q8_0);
-        default:           return 1u;
-    }
-}
+#define fa_quant_r_mmq(ty) (                      \
+    (ty) == GGML_TYPE_Q4_0 ? uint(QUANT_R_Q4_0) : \
+    (ty) == GGML_TYPE_Q4_1 ? uint(QUANT_R_Q4_1) : \
+    (ty) == GGML_TYPE_Q5_0 ? uint(QUANT_R_Q5_0) : \
+    (ty) == GGML_TYPE_Q5_1 ? uint(QUANT_R_Q5_1) : \
+    (ty) == GGML_TYPE_Q8_0 ? uint(QUANT_R_Q8_0) : 1u)
 
-bool fa_type_needs_shmem(uint ty) {
-    switch (ty) {
-        case GGML_TYPE_IQ4_NL: return true;
-        default:             return false;
-    }
-}
+#define fa_type_needs_shmem(ty) ((ty) == GGML_TYPE_IQ4_NL)
 
 #endif // !defined(GGML_FA_TYPES_COMP)

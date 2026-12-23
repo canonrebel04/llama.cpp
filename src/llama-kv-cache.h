@@ -5,6 +5,8 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -147,9 +149,18 @@ public:
                           void * kv_stream_phase_arena = nullptr,
                           size_t kv_stream_maximum_pool_bytes = 0,
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache() = default;
+
+    // the K/V of layer il are in the file-backed host buffer
+    bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
+
+    // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
+    static bool tensor_in_file(const ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -395,6 +406,16 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // K/V of the sparse attention layers in a file mapped to host memory (--kv-offload-dir)
+    struct kv_file_map {
+        void * addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        ~kv_file_map();
+    };
+    std::unique_ptr<kv_file_map> kv_file;
+    std::set<int32_t>            kv_file_layers;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     struct kv_stream_runtime_owner {

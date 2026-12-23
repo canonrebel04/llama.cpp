@@ -6,7 +6,10 @@
 
 #include <cstdlib>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -32,6 +35,8 @@ static void unset_test_env(const char * name) {
 }
 
 static void test(void) {
+    test_config_and_data_dirs();
+
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,

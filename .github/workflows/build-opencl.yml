@@ -46,10 +46,9 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.21
         with:
-          key: opencl-windows-2025-x64
           variant: ccache
-          evict-old-files: 1d
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          restore: false
+          save: false
 
       - name: Install Ninja
         id: install_ninja
@@ -60,6 +59,15 @@ jobs:
         run: |
           choco install llvm --version=22.1.8
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
+        with:
+          key: opencl-windows-2025-x64
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
 
       - name: Install OpenCL Headers and Libs
         id: install_opencl

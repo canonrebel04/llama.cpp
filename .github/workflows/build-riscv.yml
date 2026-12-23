@@ -34,7 +34,7 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
-  ubuntu-cpu-riscv64-native:
+  ubuntu-24-riscv64:
     runs-on: ubuntu-24.04-riscv
 
     steps:
@@ -82,6 +82,7 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_FATAL_WARNINGS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DGGML_RPC=ON \
@@ -89,6 +90,18 @@ jobs:
             -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++-14
 
           time cmake --build build --config Release -j $(nproc)
+
+      # - name: ccache-buckets-save
+      #   if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      #   uses: ./.github/actions/ccache-buckets
+      #   env:
+      #     HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+      #   with:
+      #     key: riscv-ubuntu-24
+      #     folder: llama.cpp
+      #     evict-old-files: 1d
+      #     hf_bucket: ggml-org/cache
+      #     save: true
 
       - name: Test
         id: cmake_test
